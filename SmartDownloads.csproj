@@ -8,7 +8,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>SmartDownloads</AssemblyName>
     <RootNamespace>SmartDownloads</RootNamespace>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>false</SelfContained>

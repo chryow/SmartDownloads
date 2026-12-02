@@ -106,6 +106,14 @@ jobs:
           - **`SmartDownloads-win-x64-compact.exe`** (~305 KB) — requires the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/8.0).
           - **`SmartDownloads-win-x64-standalone.exe`** (~69 MB) — self-contained single-file executable; **no installation or admin rights required** (recommended for locked-down work laptops).
           - **`SHA256SUMS.txt`** — SHA-256 verification checksums for both binaries.
+
+          ### Security Hardening (v1.2.1)
+          - Pinned all Win32 P/Invokes to `%SystemRoot%\System32` (`DefaultDllImportSearchPaths(System32)` / `CA5392`) to prevent DLL search-order hijacking
+          - Added `CWE-117` log sanitization stripping newlines and control characters from `organizer.log` entries to prevent forged move replay
+          - Blocked symlink/reparse-point reads and writes on `rules.json`, `organizer.log`, and `crash.log`, with DoS size caps (`1 MB` rules / `2 MB` log replay)
+          - Replaced `UseShellExecute = true` folder launches with explicit `%SystemRoot%\explorer.exe` + `ArgumentList` and validated data-directory containment before opening config/log files
+          - Rejected Windows reserved DOS device names (`CON`, `NUL`, `PRN`, `COM1`–`COM9`, `LPT1`–`LPT9`) and trailing dots/spaces in rule folder names and undo targets
+          - Isolated GitHub Actions `contents: write` permissions strictly to the tag-only `release` job with an enforced CI security & NuGet audit gate
           EOF
 
           TAG="${GITHUB_REF_NAME}"
