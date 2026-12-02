@@ -1,3 +1,7 @@
+using System.Runtime.InteropServices;
+
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 namespace SmartDownloads;
 
 /// <summary>
@@ -55,6 +59,40 @@ public static class AppPaths
                 fs.WriteByte(0);
             }
             return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool IsStrictlyInsideDataDirectory(string candidatePath)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string normalizedDataPrefix = Path.GetFullPath(DataDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            string full = Path.GetFullPath(candidatePath);
+            return full.StartsWith(normalizedDataPrefix, StringComparison.OrdinalIgnoreCase)
+                && full.Length > normalizedDataPrefix.Length;
         }
         catch
         {
@@ -145,6 +183,11 @@ internal static class Program
     private static void LogCrash(string source, string details)
     {
         string crashLogPath = AppPaths.CrashLogPath;
+        if (AppPaths.IsReparsePoint(crashLogPath))
+        {
+            return;
+        }
+
         string entry =
             $"======================================================================{Environment.NewLine}" +
             $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {source}{Environment.NewLine}" +

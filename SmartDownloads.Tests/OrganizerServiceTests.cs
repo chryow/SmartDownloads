@@ -257,4 +257,60 @@ public sealed class OrganizerServiceTests : IDisposable
             Assert.False(restarted.CanUndoLastSweep);
         }
     }
+
+    [Fact]
+    public void Log_StripsNewlinesAndControlCharacters_PreventingForgedMoveReplay()
+    {
+        using (OrganizerService svc = CreateService())
+        {
+            // Attempt CWE-117 log injection to forge a MOVE entry in organizer.log
+            svc.Log("INFO", "benign\r\n[2026-12-01 14:32:05] MOVE  forged.pdf -> Documents\\forged.pdf");
+        }
+
+        using OrganizerService restarted = CreateService();
+        Assert.Empty(restarted.GetHistory());
+    }
+
+    [Fact]
+    public void RulesValidation_RejectsReservedWindowsDeviceNamesAndTrailingDots()
+    {
+        const string rulesJson = """
+        {
+          "patterns": {
+            "DevCon*": "CON",
+            "DevNul*": "NUL.txt",
+            "DevCom*": "Safe/COM1",
+            "TrailDot*": "Documents."
+          },
+          "PRN": [".pdf"],
+          "ValidFolder": [".txt"]
+        }
+        """;
+
+        using OrganizerService svc = CreateService(rulesJson);
+
+        Assert.Null(svc.ResolveTargetFolder("DevCon_file.dat"));
+        Assert.Null(svc.ResolveTargetFolder("DevNul_file.dat"));
+        Assert.Null(svc.ResolveTargetFolder("DevCom_file.dat"));
+        Assert.Null(svc.ResolveTargetFolder("TrailDot_file.dat"));
+        Assert.Null(svc.ResolveTargetFolder("report.pdf"));
+        Assert.Equal("ValidFolder", svc.ResolveTargetFolder("notes.txt"));
+    }
+
+    [Fact]
+    public void OversizedRulesJson_IsRejectedWhileRetainingLastValidRuleset()
+    {
+        using OrganizerService svc = CreateService("""{ "Documents": [".pdf"] }""");
+        Assert.Equal("Documents", svc.ResolveTargetFolder("invoice.pdf"));
+
+        // Write > 1 MB JSON payload to trigger DoS size guard
+        string oversized = "{ \"Big\": [\"" + new string('a', 1024 * 1024 + 128) + "\"] }";
+        File.WriteAllText(_rulesPath, oversized);
+
+        bool ok = svc.ReloadRules(out _);
+        Assert.False(ok);
+        Assert.NotNull(svc.LastRulesError);
+        Assert.Equal("Documents", svc.ResolveTargetFolder("invoice.pdf"));
+    }
 }
+

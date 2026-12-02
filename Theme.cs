@@ -120,6 +120,7 @@ public static class Theme
     }
 
     [DllImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern bool DestroyIcon(IntPtr hIcon);
 }
 

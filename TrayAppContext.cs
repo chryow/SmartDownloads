@@ -356,11 +356,7 @@ public sealed class TrayAppContext : ApplicationContext
                 _organizer.IsPathStrictlyInsideDownloads(folderPath) &&
                 Directory.Exists(folderPath))
             {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = folderPath,
-                    UseShellExecute = true
-                });
+                OpenFolderInExplorer(folderPath);
                 ShowBalloon($"'{entry.FileName}' was moved or removed — opened {entry.FolderName}/ instead.");
                 return;
             }
@@ -372,6 +368,21 @@ public sealed class TrayAppContext : ApplicationContext
             _organizer.Log("ERROR", $"Failed to reveal '{entry.FileName}' in Explorer: {ex.Message}");
             ShowBalloon("Could not open Explorer for that file.");
         }
+    }
+
+    private static void OpenFolderInExplorer(string folderPath)
+    {
+        string explorerExe = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            "explorer.exe");
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = explorerExe,
+            UseShellExecute = false
+        };
+        psi.ArgumentList.Add(folderPath);
+        Process.Start(psi);
     }
 
     private static bool TryOpenFolderAndSelectItem(string fullFilePath)
@@ -417,6 +428,7 @@ public sealed class TrayAppContext : ApplicationContext
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern int SHParseDisplayName(
         string pszName,
         IntPtr pbc,
@@ -425,6 +437,7 @@ public sealed class TrayAppContext : ApplicationContext
         out uint psfgaoOut);
 
     [DllImport("shell32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern int SHOpenFolderAndSelectItems(
         IntPtr pidlFolder,
         uint cidl,
@@ -432,6 +445,7 @@ public sealed class TrayAppContext : ApplicationContext
         uint dwFlags);
 
     [DllImport("shell32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern void ILFree(IntPtr pidl);
 
     private void OpenDownloadsFolder()
@@ -439,11 +453,7 @@ public sealed class TrayAppContext : ApplicationContext
         try
         {
             Directory.CreateDirectory(_organizer.DownloadsPath);
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = _organizer.DownloadsPath,
-                UseShellExecute = true
-            });
+            OpenFolderInExplorer(_organizer.DownloadsPath);
         }
         catch (Exception ex)
         {
@@ -457,6 +467,15 @@ public sealed class TrayAppContext : ApplicationContext
         try
         {
             _organizer.EnsureRulesFileExists();
+            if (!AppPaths.IsStrictlyInsideDataDirectory(_organizer.RulesFilePath) ||
+                AppPaths.IsReparsePoint(_organizer.RulesFilePath) ||
+                !File.Exists(_organizer.RulesFilePath))
+            {
+                _organizer.Log("ERROR", "Blocked opening rules.json: path is missing, symlinked, or outside app data directory.");
+                ShowBalloon("Blocked opening rules.json (invalid or symlinked file).");
+                return;
+            }
+
             Process.Start(new ProcessStartInfo
             {
                 FileName = _organizer.RulesFilePath,
@@ -475,6 +494,15 @@ public sealed class TrayAppContext : ApplicationContext
         try
         {
             _organizer.EnsureLogFileExists();
+            if (!AppPaths.IsStrictlyInsideDataDirectory(_organizer.LogFilePath) ||
+                AppPaths.IsReparsePoint(_organizer.LogFilePath) ||
+                !File.Exists(_organizer.LogFilePath))
+            {
+                _organizer.Log("ERROR", "Blocked opening organizer.log: path is missing, symlinked, or outside app data directory.");
+                ShowBalloon("Blocked opening organizer.log (invalid or symlinked file).");
+                return;
+            }
+
             Process.Start(new ProcessStartInfo
             {
                 FileName = _organizer.LogFilePath,
@@ -684,9 +712,11 @@ public sealed class TrayAppContext : ApplicationContext
         }
 
         [DllImport("user32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
         [DllImport("user32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     }
 }

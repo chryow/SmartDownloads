@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -23,6 +23,12 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+
+      - name: Security & vulnerability audit
+        run: |
+          dotnet build SmartDownloads.csproj -c Release -p:AnalysisLevel=latest-security -p:EnableNETAnalyzers=true -p:WarningsAsErrors=CA5392
+          dotnet restore SmartDownloads.Tests/SmartDownloads.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=low
+          dotnet list SmartDownloads.Tests/SmartDownloads.Tests.csproj package --vulnerable --include-transitive
 
       - name: Run automated unit tests
         run: >
@@ -64,40 +70,53 @@ jobs:
           path: ./publish/standalone/SmartDownloads.exe
           if-no-files-found: error
 
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download compact artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartDownloads-win-x64-compact
+          path: ./release-assets/compact
+
+      - name: Download standalone artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartDownloads-win-x64-standalone
+          path: ./release-assets/standalone
+
       - name: Publish GitHub Release on version tag
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p ./release-assets
-          cp ./publish/compact/SmartDownloads.exe ./release-assets/SmartDownloads-win-x64-compact.exe
-          cp ./publish/standalone/SmartDownloads.exe ./release-assets/SmartDownloads-win-x64-standalone.exe
+          cp ./release-assets/compact/SmartDownloads.exe ./release-assets/SmartDownloads-win-x64-compact.exe
+          cp ./release-assets/standalone/SmartDownloads.exe ./release-assets/SmartDownloads-win-x64-standalone.exe
           (cd ./release-assets && sha256sum SmartDownloads-win-x64-compact.exe SmartDownloads-win-x64-standalone.exe > SHA256SUMS.txt)
 
           cat <<'EOF' > ./release-assets/notes.md
           Lightweight, zero-dependency .NET 8 Windows system tray utility that automatically organizes your `Downloads` folder in an **Editorial E-Ink** aesthetic.
 
           ### Downloads
-          - **`SmartDownloads-win-x64-compact.exe`** (~295 KB) — requires the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/8.0).
+          - **`SmartDownloads-win-x64-compact.exe`** (~305 KB) — requires the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/8.0).
           - **`SmartDownloads-win-x64-standalone.exe`** (~69 MB) — self-contained single-file executable; **no installation or admin rights required** (recommended for locked-down work laptops).
           - **`SHA256SUMS.txt`** — SHA-256 verification checksums for both binaries.
-
-          ### What's New in v1.2.0
-          - **Smarter Rules Engine:** Added `"ignore"` globs evaluated first (default `["*_KEEP.*", "*.iso"]`), dynamic date tokens (`{YYYY}`, `{YYYY-MM}`, `{YYYY-MM-DD}`) with per-segment symlink/reparse validation, configurable `"purge_days"` Recycle-Bin maintenance, dry-run `PreviewOrganizeExisting()`, and `BatchId`-tagged **Undo Last Sweep** (persisted in `organizer.log`)
-          - **Keyboard-First Editorial Ledger:** Global `Ctrl+Shift+D` hotkey (`RegisterHotKey`), inline dry-run sweep confirmation strip (`SWEEP N FILES -> M FOLDERS` with `CONFIRM` / `CANCEL`), full keyboard navigation (`Up`/`Down`, `Enter`, `Ctrl+C`, `Ctrl+Z`, `Ctrl+Shift+Z`), instant type-to-filter (`Ctrl+F` or start typing, 2-step `Esc`), and one-click `EXPORT` receipt summary to clipboard
-          - **Automated CI Test Suite:** Added `SmartDownloads.Tests` (xUnit) verifying path containment, rule priority, date token expansion, collision renaming, malformed `rules.json` recovery, and batch undo on every build before publishing
           EOF
 
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "${GITHUB_REPOSITORY}" \
               ./release-assets/SmartDownloads-win-x64-compact.exe \
               ./release-assets/SmartDownloads-win-x64-standalone.exe \
               ./release-assets/SHA256SUMS.txt \
               --clobber
           else
-            gh release create "$TAG" \
+            gh release create "$TAG" -R "${GITHUB_REPOSITORY}" \
               ./release-assets/SmartDownloads-win-x64-compact.exe \
               ./release-assets/SmartDownloads-win-x64-standalone.exe \
               ./release-assets/SHA256SUMS.txt \

@@ -46,8 +46,17 @@ public sealed class OrganizerService : IDisposable
     private const int MaxConcurrentMoves = 4;
     private const long MaxLogBytes = 512 * 1024;
     private const long RetainedLogBytes = 256 * 1024;
+    private const long MaxRulesFileBytes = 1024 * 1024;
+    private const long MaxLogReplayBytes = 2 * 1024 * 1024;
 
     private static readonly Guid FolderIdDownloads = new("374DE290-123F-4565-9164-39C4925E467B");
+
+    private static readonly HashSet<string> ReservedWindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
 
     private static readonly HashSet<string> IgnoredExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -273,6 +282,7 @@ public sealed class OrganizerService : IDisposable
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern int SHGetKnownFolderPath(
         [MarshalAs(UnmanagedType.LPStruct)] Guid rfid,
         uint dwFlags,
@@ -941,6 +951,13 @@ public sealed class OrganizerService : IDisposable
             {
                 Directory.CreateDirectory(DownloadsPath);
                 string desiredFileName = Path.GetFileName(targetMove.SourcePath);
+                if (!IsSafeSingleFileName(desiredFileName))
+                {
+                    message = "Blocked undo: recorded source filename is invalid.";
+                    Log("ERROR", message);
+                    return false;
+                }
+
                 restoredPath = GetUniqueDestinationPath(DownloadsPath, desiredFileName);
 
                 if (!IsPathStrictlyInsideDownloads(restoredPath))
@@ -1013,7 +1030,7 @@ public sealed class OrganizerService : IDisposable
 
     public void EnsureRulesFileExists()
     {
-        if (File.Exists(RulesFilePath))
+        if (File.Exists(RulesFilePath) || IsReparsePoint(RulesFilePath))
         {
             return;
         }
@@ -1046,7 +1063,7 @@ public sealed class OrganizerService : IDisposable
     {
         lock (_logLock)
         {
-            if (!File.Exists(LogFilePath))
+            if (!File.Exists(LogFilePath) && !IsReparsePoint(LogFilePath))
             {
                 File.WriteAllText(LogFilePath, string.Empty);
             }
@@ -1057,6 +1074,17 @@ public sealed class OrganizerService : IDisposable
     {
         try
         {
+            if (IsReparsePoint(RulesFilePath))
+            {
+                throw new IOException("Refusing to load rules.json because it is a symlink/reparse point.");
+            }
+
+            var rulesInfo = new FileInfo(RulesFilePath);
+            if (rulesInfo.Exists && rulesInfo.Length > MaxRulesFileBytes)
+            {
+                throw new InvalidDataException($"rules.json exceeds the maximum allowed size ({MaxRulesFileBytes / 1024} KB).");
+            }
+
             string json = File.ReadAllText(RulesFilePath);
             using JsonDocument doc = JsonDocument.Parse(json, JsonDocOptions);
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
@@ -1223,13 +1251,19 @@ public sealed class OrganizerService : IDisposable
 
     private void RestoreHistoryFromLog()
     {
-        if (!File.Exists(LogFilePath))
+        if (!File.Exists(LogFilePath) || IsReparsePoint(LogFilePath))
         {
             return;
         }
 
         try
         {
+            var logInfo = new FileInfo(LogFilePath);
+            if (!logInfo.Exists || logInfo.Length > MaxLogReplayBytes)
+            {
+                return;
+            }
+
             var restored = new List<MoveRecord>();
             foreach (string line in File.ReadLines(LogFilePath))
             {
@@ -1364,6 +1398,12 @@ public sealed class OrganizerService : IDisposable
             return false;
         }
 
+        // Reject trailing dots or spaces (silently stripped by Win32 APIs).
+        if (name.EndsWith('.') || name.EndsWith(' '))
+        {
+            return false;
+        }
+
         if (name.Contains(Path.DirectorySeparatorChar) ||
             name.Contains(Path.AltDirectorySeparatorChar) ||
             name.Contains(':'))
@@ -1371,7 +1411,20 @@ public sealed class OrganizerService : IDisposable
             return false;
         }
 
-        return name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+        if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            return false;
+        }
+
+        // Reject Windows DOS reserved device names (CON, NUL, PRN, AUX, COM1-9, LPT1-9) with or without extension.
+        int dotIndex = name.IndexOf('.');
+        string baseName = (dotIndex >= 0 ? name[..dotIndex] : name).TrimEnd(' ');
+        if (ReservedWindowsDeviceNames.Contains(baseName))
+        {
+            return false;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -1978,11 +2031,18 @@ public sealed class OrganizerService : IDisposable
 
     public void Log(string level, string message)
     {
-        string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {level,-5} {message}{Environment.NewLine}";
+        string safeLevel = SanitizeLogText(level);
+        string safeMessage = SanitizeLogText(message);
+        string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {safeLevel,-5} {safeMessage}{Environment.NewLine}";
         lock (_logLock)
         {
             try
             {
+                if (IsReparsePoint(LogFilePath))
+                {
+                    return;
+                }
+
                 File.AppendAllText(LogFilePath, line);
                 TrimLogIfOversized();
             }
@@ -1993,8 +2053,29 @@ public sealed class OrganizerService : IDisposable
         }
     }
 
+    private static string SanitizeLogText(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(value.Length);
+        for (int i = 0; i < value.Length; i++)
+        {
+            char ch = value[i];
+            sb.Append(ch < 0x20 || ch == 0x7F ? ' ' : ch);
+        }
+        return sb.ToString();
+    }
+
     private void TrimLogIfOversized()
     {
+        if (IsReparsePoint(LogFilePath))
+        {
+            return;
+        }
+
         var info = new FileInfo(LogFilePath);
         if (!info.Exists || info.Length <= MaxLogBytes)
         {
