@@ -1,0 +1,9 @@
+bin/
+obj/
+publish/
+*.user
+*.suo
+.vs/
+organizer.log
+crash.log
+rules.json
