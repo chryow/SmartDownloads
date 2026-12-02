@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 namespace SmartDownloads;
@@ -11,6 +12,7 @@ public sealed class TrayAppContext : ApplicationContext
 {
     private const string StartupRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     private const string StartupValueName = "SmartDownloads";
+    private const int DefaultInstallerPurgeDays = 30;
 
     private readonly OrganizerService _organizer;
     private readonly DashboardForm _dashboard;
@@ -61,6 +63,7 @@ public sealed class TrayAppContext : ApplicationContext
 
         _pauseMenuItem = CreateMenuItem("Pause Watching", (_, _) => _organizer.TogglePause());
         _undoMenuItem = CreateMenuItem("Undo Last Move", OnUndoLastMoveClicked);
+        var purgeInstallersItem = CreateMenuItem("Purge Old Installers (30d+)", OnPurgeInstallersClicked);
 
         var openDownloadsItem = CreateMenuItem("Open Downloads Folder", (_, _) => OpenDownloadsFolder());
         var editRulesItem = CreateMenuItem("Edit Rules (rules.json)", (_, _) => OpenRulesFile());
@@ -76,6 +79,7 @@ public sealed class TrayAppContext : ApplicationContext
             organizeNowItem,
             _pauseMenuItem,
             _undoMenuItem,
+            purgeInstallersItem,
             new ToolStripSeparator(),
             openDownloadsItem,
             editRulesItem,
@@ -137,7 +141,7 @@ public sealed class TrayAppContext : ApplicationContext
 
         void ShowLedger()
         {
-            if (!_isDisposed)
+            if (!_isDisposed && !_dashboard.IsDisposed)
             {
                 _dashboard.ShowNearTray();
             }
@@ -193,6 +197,12 @@ public sealed class TrayAppContext : ApplicationContext
         ShowBalloon(message);
     }
 
+    private void OnPurgeInstallersClicked(object? sender, EventArgs e)
+    {
+        _organizer.PurgeOldInstallers(DefaultInstallerPurgeDays, out string message);
+        ShowBalloon(message);
+    }
+
     private void OnReloadRulesClicked(object? sender, EventArgs e)
     {
         _organizer.ReloadRules(out string statusMessage);
@@ -241,26 +251,54 @@ public sealed class TrayAppContext : ApplicationContext
         _startupMenuItem.Checked = IsStartupEnabled();
 
         _notifyIcon.Icon = paused ? _pausedIcon : _activeIcon;
-        _notifyIcon.Text = paused ? "SmartDownloads — Paused" : "SmartDownloads — Active";
+        _notifyIcon.Text = paused
+            ? "SmartDownloads — Paused"
+            : string.IsNullOrEmpty(_organizer.LastRulesError)
+                ? "SmartDownloads — Active"
+                : "SmartDownloads — Active (rules.json error)";
     }
 
+    /// <summary>
+    /// Reveals a moved file in Windows Explorer using Win32 SHOpenFolderAndSelectItems
+    /// (avoids shell command-line parsing & relative explorer.exe hijacking).
+    /// </summary>
     private void RevealEntryInExplorer(MoveRecord entry)
     {
+        if (!_organizer.IsPathStrictlyInsideDownloads(entry.DestinationPath))
+        {
+            _organizer.Log("ERROR", $"Blocked Explorer reveal outside Downloads: '{entry.DestinationPath}'.");
+            ShowBalloon("Blocked reveal: path lies outside Downloads.");
+            return;
+        }
+
         try
         {
             if (File.Exists(entry.DestinationPath))
             {
-                Process.Start(new ProcessStartInfo
+                if (TryOpenFolderAndSelectItem(entry.DestinationPath))
                 {
-                    FileName = "explorer.exe",
-                    Arguments = $"/select,\"{entry.DestinationPath}\"",
-                    UseShellExecute = true
-                });
+                    return;
+                }
+
+                // Safe explicit %SystemRoot%\explorer.exe fallback
+                string explorerExe = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    "explorer.exe");
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = explorerExe,
+                    UseShellExecute = false
+                };
+                psi.ArgumentList.Add($"/select,{entry.DestinationPath}");
+                Process.Start(psi);
                 return;
             }
 
             string? folderPath = Path.GetDirectoryName(entry.DestinationPath);
-            if (!string.IsNullOrEmpty(folderPath) && Directory.Exists(folderPath))
+            if (!string.IsNullOrEmpty(folderPath) &&
+                _organizer.IsPathStrictlyInsideDownloads(folderPath) &&
+                Directory.Exists(folderPath))
             {
                 Process.Start(new ProcessStartInfo
                 {
@@ -279,6 +317,66 @@ public sealed class TrayAppContext : ApplicationContext
             ShowBalloon("Could not open Explorer for that file.");
         }
     }
+
+    private static bool TryOpenFolderAndSelectItem(string fullFilePath)
+    {
+        string? folderPath = Path.GetDirectoryName(fullFilePath);
+        if (string.IsNullOrEmpty(folderPath))
+        {
+            return false;
+        }
+
+        IntPtr folderPidl = IntPtr.Zero;
+        IntPtr filePidl = IntPtr.Zero;
+        try
+        {
+            if (SHParseDisplayName(folderPath, IntPtr.Zero, out folderPidl, 0, out _) != 0 || folderPidl == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            if (SHParseDisplayName(fullFilePath, IntPtr.Zero, out filePidl, 0, out _) != 0 || filePidl == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            IntPtr[] items = { filePidl };
+            return SHOpenFolderAndSelectItems(folderPidl, (uint)items.Length, items, 0) == 0;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (filePidl != IntPtr.Zero)
+            {
+                ILFree(filePidl);
+            }
+            if (folderPidl != IntPtr.Zero)
+            {
+                ILFree(folderPidl);
+            }
+        }
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHParseDisplayName(
+        string pszName,
+        IntPtr pbc,
+        out IntPtr ppidl,
+        uint sfgaoIn,
+        out uint psfgaoOut);
+
+    [DllImport("shell32.dll")]
+    private static extern int SHOpenFolderAndSelectItems(
+        IntPtr pidlFolder,
+        uint cidl,
+        [MarshalAs(UnmanagedType.LPArray)] IntPtr[] apidl,
+        uint dwFlags);
+
+    [DllImport("shell32.dll")]
+    private static extern void ILFree(IntPtr pidl);
 
     private void OpenDownloadsFolder()
     {
@@ -364,12 +462,31 @@ public sealed class TrayAppContext : ApplicationContext
         }
     }
 
+    /// <summary>
+    /// Verifies that the HKCU\Run entry exists AND points to the current executable path
+    /// (avoids stale checkmarks if the portable .exe was moved).
+    /// </summary>
     private static bool IsStartupEnabled()
     {
         try
         {
             using RegistryKey? key = Registry.CurrentUser.OpenSubKey(StartupRegistryPath, writable: false);
-            return key?.GetValue(StartupValueName) is string value && !string.IsNullOrWhiteSpace(value);
+            if (key?.GetValue(StartupValueName) is not string rawValue || string.IsNullOrWhiteSpace(rawValue))
+            {
+                return false;
+            }
+
+            string registeredPath = rawValue.Trim().Trim('"');
+            string currentPath = Environment.ProcessPath ?? Application.ExecutablePath;
+            if (string.IsNullOrWhiteSpace(registeredPath) || string.IsNullOrWhiteSpace(currentPath))
+            {
+                return false;
+            }
+
+            return string.Equals(
+                Path.GetFullPath(registeredPath),
+                Path.GetFullPath(currentPath),
+                StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
@@ -393,7 +510,7 @@ public sealed class TrayAppContext : ApplicationContext
             {
                 string exePath = Environment.ProcessPath ?? Application.ExecutablePath;
                 key.SetValue(StartupValueName, $"\"{exePath}\"", RegistryValueKind.String);
-                _organizer.Log("INFO", "Enabled 'Start with Windows' in HKCU Run registry.");
+                _organizer.Log("INFO", $"Enabled 'Start with Windows' for '{exePath}'.");
             }
             else
             {

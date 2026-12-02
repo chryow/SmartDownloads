@@ -1,22 +1,21 @@
 # SmartDownloads
 
-A lightweight, zero-dependency Windows system tray utility in C# (.NET 8 WinForms) that automatically organizes `%USERPROFILE%\Downloads` into category subfolders, styled in a strict **Editorial E-Ink** aesthetic.
+A lightweight, zero-dependency Windows system tray utility in C# (.NET 8 WinForms) that automatically organizes your Windows `Downloads` folder into category subfolders, styled in a strict **Editorial E-Ink** aesthetic.
 
 ## Features
 
-- **Automatic Background Watching:** Monitors the top level of `%USERPROFILE%\Downloads` for newly created and renamed files, ignoring incomplete browser downloads (`.crdownload`, `.part`, `.tmp`, `.download`, `.opdownload`), Office lock files (`~$*`), and system files (`desktop.ini`, `thumbs.db`).
-- **Lock-Safe & Size-Stable Moving:** Retries up to 5 times (1.5s interval) until files are unlocked and finished writing, bounds batch concurrency to avoid CPU spikes, and never overwrites existing files (automatically appends ` (1)`, ` (2)`, etc.).
-- **Live-Reloading Rules (`rules.json`):** Auto-generates default category rules (`Installers`, `Archives`, `Documents`, `Images`, `Media`, `Code`) next to `SmartDownloads.exe` and automatically reloads rules whenever you save `rules.json`.
-- **Interactive Receipt Ledger Popup:** Borderless `380x440` floating ledger above the system tray with daily move count, `ORGANIZE NOW`, `PAUSE` / `RESUME`, `UNDO LAST` (or `Ctrl+Z`), and click-any-row to reveal the moved file in Windows Explorer.
-- **Persistent Ledger & Auto-Trimming Logs:** Restores recent moves across restarts from `organizer.log`, automatically trims `organizer.log` at 512 KB, and writes unhandled exception stack traces to `crash.log`.
-- **Single-Instance Relaunch:** Launching `SmartDownloads.exe` while already running in the tray pops open the receipt ledger.
-- **Editorial E-Ink Tray Menu:** Custom-rendered right-click menu with `Start with Windows` (`HKCU\...\Run`), `Open Log`, and `Edit Rules`.
+- **Corporate-Ready Folder Resolution & Recovery:** Queries Windows `FOLDERID_Downloads` (`SHGetKnownFolderPath`) to support OneDrive/IT-redirected Downloads folders, automatically self-heals `FileSystemWatcher` on error or laptop sleep/resume (`SystemEvents.PowerModeChanged`), and falls back to `%LOCALAPPDATA%\SmartDownloads` if launched from a read-only folder.
+- **Security Hardened:** Skips symlinks/reparse points, hidden, system, Office temp (`~$*`), and incomplete browser files (`.crdownload`, `.part`, `.tmp`, `.download`, `.opdownload`), blocks moves into symlinked target subfolders, validates replayed `organizer.log` paths strictly inside `Downloads`, reveals files via Win32 `SHOpenFolderAndSelectItems`, and validates that the `HKCU\...\Run` entry matches the current executable path.
+- **Exponential Backoff & Bounded Concurrency:** Uses `1s → 2s → 4s → 8s → 15s → 30s` (~60s total) lock & size-stability retries with a 4-task concurrency cap and collision-safe naming (` (1)`, ` (2)`).
+- **Pattern & Extension Rules (`rules.json`):** Supports optional filename glob `"patterns"` (e.g., `"Screenshot*": "Screenshots"`) evaluated before extension rules, live auto-reloads on save, keeps the last valid ruleset on JSON syntax errors, and displays a vermilion warning banner in the ledger until fixed.
+- **Interactive Receipt Ledger Popup:** Borderless `380x440` floating ledger with dynamic multi-monitor DPI rescaling, daily move counter, receipt date dividers (`— TODAY —`, `— YESTERDAY —`), strikethrough for moved/deleted files, left-click to reveal in Explorer, right-click row menu (`Reveal in Explorer`, `Undo This Move`, `Copy Path`), and `Ctrl+Z` undo.
+- **Safe Maintenance & Logging:** Includes a `Purge Old Installers (30d+)` menu item that sends old `/Installers` files to the Windows Recycle Bin, restores recent moves from `organizer.log` across restarts, auto-trims `organizer.log` at 512 KB, and logs unhandled exceptions to `crash.log`.
 
 ## Building Locally (Windows)
 
 Requires the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
 
-**Compact (~220 KB, requires .NET 8 Desktop Runtime):**
+**Compact (~230 KB, requires .NET 8 Desktop Runtime):**
 ```powershell
 dotnet publish SmartDownloads.csproj -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -o ./publish/compact
 ```
@@ -26,8 +25,9 @@ dotnet publish SmartDownloads.csproj -c Release -r win-x64 --no-self-contained -
 dotnet publish SmartDownloads.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o ./publish/standalone
 ```
 
-## GitHub Actions CI/CD
+## GitHub Actions CI/CD & Releases
 
-Pushing to `main` (or triggering `workflow_dispatch`) runs `.github/workflows/build.yml` on `windows-latest` and uploads both artifacts:
-- `SmartDownloads-win-x64-compact` — lightweight ~220 KB `.exe` (requires .NET 8 Desktop Runtime)
-- `SmartDownloads-win-x64-standalone` — compressed self-contained `.exe` (zero installs required)
+Pushing to `main` builds both `win-x64` artifacts on `windows-latest`. Pushing any `v*` tag (e.g., `v1.1.0`) automatically publishes a GitHub Release with:
+- `SmartDownloads-win-x64-compact.exe`
+- `SmartDownloads-win-x64-standalone.exe`
+- `SHA256SUMS.txt`

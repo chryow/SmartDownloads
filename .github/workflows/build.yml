@@ -67,19 +67,20 @@ jobs:
           mkdir -p ./release-assets
           cp ./publish/compact/SmartDownloads.exe ./release-assets/SmartDownloads-win-x64-compact.exe
           cp ./publish/standalone/SmartDownloads.exe ./release-assets/SmartDownloads-win-x64-standalone.exe
+          (cd ./release-assets && sha256sum SmartDownloads-win-x64-compact.exe SmartDownloads-win-x64-standalone.exe > SHA256SUMS.txt)
 
           cat <<'EOF' > ./release-assets/notes.md
           Lightweight, zero-dependency .NET 8 Windows system tray utility that automatically organizes your `Downloads` folder in an **Editorial E-Ink** aesthetic.
 
           ### Downloads
-          - **`SmartDownloads-win-x64-compact.exe`** (~228 KB) — requires the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/8.0).
+          - **`SmartDownloads-win-x64-compact.exe`** (~230 KB) — requires the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/8.0).
           - **`SmartDownloads-win-x64-standalone.exe`** (~69 MB) — self-contained single-file executable; **no installation or admin rights required** (recommended for locked-down work laptops).
+          - **`SHA256SUMS.txt`** — SHA-256 verification checksums for both binaries.
 
           ### Highlights
-          - Automatic top-level `Downloads` organization with `rules.json` auto-generation and live auto-reload on save
-          - Lock-safe & size-stable moving (5-attempt retry loop, Office `~$*` & incomplete browser download filtering, bounded batch concurrency, never overwrites existing files)
-          - Compact `380x440` Editorial E-Ink receipt ledger above the system tray with daily move counter, click-row to reveal in Windows Explorer, `Ctrl+Z` undo, persistent recent history, and auto-trimming `organizer.log`
-          - Custom-rendered Editorial E-Ink tray menu with `Start with Windows` (`HKCU\...\Run`) and single-instance relaunch to open the ledger
+          - **Security & Path Hardening:** Symlink/reparse-point and hidden-file protection on source files and target subfolders, strict Downloads containment checks on `organizer.log` replay and undo, Win32 `SHOpenFolderAndSelectItems` Explorer reveal, and verified current-path `HKCU\Run` startup entries
+          - **Corporate & Sleep/Wake Reliability:** Queries `FOLDERID_Downloads` (`SHGetKnownFolderPath`) for OneDrive/IT-redirected Downloads folders, self-heals `FileSystemWatcher` on error and system resume (`PowerModeChanged`), exponential backoff (`1s → 2s → 4s → 8s → 15s → 30s`), and automatic `%LOCALAPPDATA%\SmartDownloads` fallback when launched from read-only folders
+          - **Editorial Ledger UX:** Filename glob `"patterns"` in `rules.json` (e.g., `Screenshot* → Screenshots`), vermilion `rules.json` error banner while retaining last valid rules, receipt date dividers (`— TODAY —`, `— YESTERDAY —`), strikethrough for missing files, right-click row actions (`Reveal`, `Undo This Move`, `Copy Path`), safe 30-day `/Installers` Recycle-Bin purge, embedded `app.ico`, and dynamic multi-monitor DPI rescaling
           EOF
 
           TAG="${GITHUB_REF_NAME}"
@@ -87,11 +88,13 @@ jobs:
             gh release upload "$TAG" \
               ./release-assets/SmartDownloads-win-x64-compact.exe \
               ./release-assets/SmartDownloads-win-x64-standalone.exe \
+              ./release-assets/SHA256SUMS.txt \
               --clobber
           else
             gh release create "$TAG" \
               ./release-assets/SmartDownloads-win-x64-compact.exe \
               ./release-assets/SmartDownloads-win-x64-standalone.exe \
+              ./release-assets/SHA256SUMS.txt \
               --title "SmartDownloads ${TAG}" \
               --notes-file ./release-assets/notes.md
           fi

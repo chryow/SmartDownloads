@@ -34,7 +34,7 @@ public static class Theme
     public static readonly Pen DashedReceiptPen = CreateDashedReceiptPen();
 
     // Colophon text
-    public const string ColophonCredit = "v1.0 // chryow";
+    public const string ColophonCredit = "v1.1 // chryow";
 
     private static readonly string MonoFamilyName = ResolveFontFamily("Cascadia Mono", "Consolas", FontFamily.GenericMonospace.Name);
     private static readonly string SerifFamilyName = ResolveFontFamily("Georgia", FontFamily.GenericSerif.Name);

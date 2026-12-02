@@ -1,5 +1,68 @@
 namespace SmartDownloads;
 
+/// <summary>
+/// Resolves a writable application data directory. Prefers the portable directory next to the executable,
+/// and transparently falls back to %LOCALAPPDATA%\SmartDownloads if launched from a write-restricted folder.
+/// </summary>
+public static class AppPaths
+{
+    public static string DataDirectory { get; } = ResolveWritableDataDirectory();
+    public static bool UsingFallbackDataDirectory { get; private set; }
+
+    public static string RulesFilePath => Path.Combine(DataDirectory, "rules.json");
+    public static string LogFilePath => Path.Combine(DataDirectory, "organizer.log");
+    public static string CrashLogPath => Path.Combine(DataDirectory, "crash.log");
+
+    private static string ResolveWritableDataDirectory()
+    {
+        string portableDir = AppContext.BaseDirectory;
+        if (IsDirectoryWritable(portableDir))
+        {
+            UsingFallbackDataDirectory = false;
+            return portableDir;
+        }
+
+        string fallbackDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "SmartDownloads");
+
+        try
+        {
+            Directory.CreateDirectory(fallbackDir);
+        }
+        catch
+        {
+            // Keep portableDir as last resort if LocalApplicationData is also unavailable.
+            return portableDir;
+        }
+
+        UsingFallbackDataDirectory = true;
+        return fallbackDir;
+    }
+
+    private static bool IsDirectoryWritable(string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
+        {
+            return false;
+        }
+
+        string probePath = Path.Combine(directoryPath, $".smartdownloads_write_probe_{Environment.ProcessId}.tmp");
+        try
+        {
+            using (var fs = new FileStream(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+            {
+                fs.WriteByte(0);
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+}
+
 internal static class Program
 {
     private const string SingleInstanceMutexName = @"Local\SmartDownloads_SingleInstance";
@@ -81,7 +144,7 @@ internal static class Program
 
     private static void LogCrash(string source, string details)
     {
-        string crashLogPath = Path.Combine(AppContext.BaseDirectory, "crash.log");
+        string crashLogPath = AppPaths.CrashLogPath;
         string entry =
             $"======================================================================{Environment.NewLine}" +
             $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {source}{Environment.NewLine}" +
