@@ -19,18 +19,36 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Publish single-file win-x64 executable
+      - name: Publish compact single-file win-x64 executable (framework-dependent)
         run: >
           dotnet publish SmartDownloads.csproj
           -c Release
           -r win-x64
           --no-self-contained
           -p:PublishSingleFile=true
-          -o ./publish
+          -o ./publish/compact
 
-      - name: Upload SmartDownloads.exe artifact
+      - name: Publish standalone single-file win-x64 executable (no runtime required)
+        run: >
+          dotnet publish SmartDownloads.csproj
+          -c Release
+          -r win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true
+          -o ./publish/standalone
+
+      - name: Upload compact SmartDownloads.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SmartDownloads-win-x64
-          path: ./publish/SmartDownloads.exe
+          name: SmartDownloads-win-x64-compact
+          path: ./publish/compact/SmartDownloads.exe
+          if-no-files-found: error
+
+      - name: Upload standalone SmartDownloads.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartDownloads-win-x64-standalone
+          path: ./publish/standalone/SmartDownloads.exe
           if-no-files-found: error

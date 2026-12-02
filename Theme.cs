@@ -17,6 +17,22 @@ public static class Theme
     public static readonly Color HairlineRule = ColorTranslator.FromHtml("#D4D0C8");
     public static readonly Color StampAccent = ColorTranslator.FromHtml("#B84A39");
 
+    // Process-lifetime cached GDI+ brushes & pens (UI thread use only — avoids per-frame allocations)
+    public static readonly SolidBrush PaperBrush = new(PaperBackground);
+    public static readonly SolidBrush SurfaceBrush = new(SecondarySurface);
+    public static readonly SolidBrush InkBrush = new(PrimaryInk);
+    public static readonly SolidBrush MutedBrush = new(MutedGraphite);
+    public static readonly SolidBrush AccentBrush = new(StampAccent);
+
+    public static readonly Pen InkPen = new(PrimaryInk, 1f);
+    public static readonly Pen PaperPen = new(PaperBackground, 1f);
+    public static readonly Pen RulePen = new(HairlineRule, 1f);
+    public static readonly Pen MutedPen = new(MutedGraphite, 1f);
+    public static readonly Pen AccentPen = new(StampAccent, 1f);
+    public static readonly Pen FocusInkPen = CreateDottedPen(MutedGraphite);
+    public static readonly Pen FocusPaperPen = CreateDottedPen(PaperBackground);
+    public static readonly Pen DashedReceiptPen = CreateDashedReceiptPen();
+
     // Colophon text
     public const string ColophonCredit = "v1.0 // chryow";
 
@@ -29,15 +45,16 @@ public static class Theme
     public static Font CreateMonoFont(float size = 8.5f, FontStyle style = FontStyle.Regular)
         => new(MonoFamilyName, size, style, GraphicsUnit.Point);
 
-    public static Pen CreateDashedReceiptPen()
+    private static Pen CreateDottedPen(Color color) => new(color, 1f)
     {
-        var pen = new Pen(HairlineRule, 1f)
-        {
-            DashStyle = DashStyle.Custom,
-            DashPattern = new[] { 3f, 3f }
-        };
-        return pen;
-    }
+        DashStyle = DashStyle.Dot
+    };
+
+    private static Pen CreateDashedReceiptPen() => new(HairlineRule, 1f)
+    {
+        DashStyle = DashStyle.Custom,
+        DashPattern = new[] { 3f, 3f }
+    };
 
     private static string ResolveFontFamily(params string[] preferredNames)
     {
@@ -68,31 +85,26 @@ public static class Theme
             g.SmoothingMode = SmoothingMode.None;
             g.Clear(Color.Transparent);
 
-            // Crisp paper card with 2px solid ink border
-            using var paperBrush = new SolidBrush(PaperBackground);
-            using var inkPen = new Pen(PrimaryInk, 2f);
-            using var inkBrush = new SolidBrush(PrimaryInk);
+            using var borderPen = new Pen(PrimaryInk, 2f);
             using var ruleBrush = new SolidBrush(HairlineRule);
 
-            g.FillRectangle(paperBrush, 2, 2, 28, 28);
-            g.DrawRectangle(inkPen, 2, 2, 27, 27);
+            g.FillRectangle(PaperBrush, 2, 2, 28, 28);
+            g.DrawRectangle(borderPen, 2, 2, 27, 27);
 
             // Top archival ledger header bar
-            g.FillRectangle(inkBrush, 2, 2, 28, 6);
+            g.FillRectangle(InkBrush, 2, 2, 28, 6);
 
             // Downward filing arrow / ledger strokes
-            g.FillRectangle(inkBrush, 15, 11, 2, 10);
-            g.FillRectangle(inkBrush, 11, 17, 10, 2);
-            g.FillRectangle(inkBrush, 13, 19, 6, 2);
-            g.FillRectangle(inkBrush, 15, 21, 2, 2);
+            g.FillRectangle(InkBrush, 15, 11, 2, 10);
+            g.FillRectangle(InkBrush, 11, 17, 10, 2);
+            g.FillRectangle(InkBrush, 13, 19, 6, 2);
+            g.FillRectangle(InkBrush, 15, 21, 2, 2);
 
             // Base tray rule
             g.FillRectangle(ruleBrush, 7, 25, 18, 2);
 
             // Editorial status stamp in bottom-right corner
-            Color stampColor = isPaused ? MutedGraphite : StampAccent;
-            using var stampBrush = new SolidBrush(stampColor);
-            g.FillRectangle(stampBrush, 21, 21, 6, 6);
+            g.FillRectangle(isPaused ? MutedBrush : AccentBrush, 21, 21, 6, 6);
         }
 
         IntPtr hIcon = bmp.GetHicon();
@@ -228,11 +240,11 @@ public sealed class EditorialButton : Control
 
         bool inverted = Enabled && (_isHovered || _isPressed);
 
-        Color bg = !Enabled
-            ? Theme.SecondarySurface
+        Brush bgBrush = !Enabled
+            ? Theme.SurfaceBrush
             : inverted
-                ? Theme.PrimaryInk
-                : Theme.PaperBackground;
+                ? Theme.InkBrush
+                : Theme.PaperBrush;
 
         Color fg = !Enabled
             ? Theme.MutedGraphite
@@ -240,21 +252,14 @@ public sealed class EditorialButton : Control
                 ? Theme.PaperBackground
                 : Theme.PrimaryInk;
 
-        Color border = !Enabled ? Theme.HairlineRule : Theme.PrimaryInk;
-
-        using var bgBrush = new SolidBrush(bg);
-        using var borderPen = new Pen(border, 1f);
+        Pen borderPen = !Enabled ? Theme.RulePen : Theme.InkPen;
 
         g.FillRectangle(bgBrush, ClientRectangle);
         g.DrawRectangle(borderPen, 0, 0, Width - 1, Height - 1);
 
         if (Focused && ShowFocusCues && Enabled)
         {
-            using var focusPen = new Pen(inverted ? Theme.PaperBackground : Theme.MutedGraphite, 1f)
-            {
-                DashStyle = DashStyle.Dot
-            };
-            g.DrawRectangle(focusPen, 3, 3, Width - 7, Height - 7);
+            g.DrawRectangle(inverted ? Theme.FocusPaperPen : Theme.FocusInkPen, 3, 3, Width - 7, Height - 7);
         }
 
         TextRenderer.DrawText(
@@ -340,12 +345,12 @@ public sealed class EditorialLinkButton : Control
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.None;
 
-        using var bgBrush = new SolidBrush(BackColor);
-        g.FillRectangle(bgBrush, ClientRectangle);
+        g.FillRectangle(Theme.SurfaceBrush, ClientRectangle);
 
+        bool useAccent = Enabled && _isHovered && UseAccentOnHover;
         Color fg = !Enabled
             ? Theme.MutedGraphite
-            : _isHovered && UseAccentOnHover
+            : useAccent
                 ? Theme.StampAccent
                 : Theme.PrimaryInk;
 
@@ -359,9 +364,8 @@ public sealed class EditorialLinkButton : Control
 
         if (Enabled && (_isHovered || Focused))
         {
-            using var linePen = new Pen(fg, 1f);
             int y = Height - 2;
-            g.DrawLine(linePen, 1, y, Width - 2, y);
+            g.DrawLine(useAccent ? Theme.AccentPen : Theme.InkPen, 1, y, Width - 2, y);
         }
     }
 }
@@ -379,31 +383,27 @@ public sealed class EditorialMenuRenderer : ToolStripProfessionalRenderer
 
     protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
     {
-        using var bgBrush = new SolidBrush(Theme.PaperBackground);
-        e.Graphics.FillRectangle(bgBrush, e.AffectedBounds);
+        e.Graphics.FillRectangle(Theme.PaperBrush, e.AffectedBounds);
     }
 
     protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
     {
-        using var bgBrush = new SolidBrush(Theme.PaperBackground);
-        e.Graphics.FillRectangle(bgBrush, e.AffectedBounds);
+        e.Graphics.FillRectangle(Theme.PaperBrush, e.AffectedBounds);
     }
 
     protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
     {
-        using var borderPen = new Pen(Theme.PrimaryInk, 1f);
         var rect = new Rectangle(0, 0, e.AffectedBounds.Width - 1, e.AffectedBounds.Height - 1);
-        e.Graphics.DrawRectangle(borderPen, rect);
+        e.Graphics.DrawRectangle(Theme.InkPen, rect);
     }
 
     protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
     {
         var rect = new Rectangle(1, 0, e.Item.Width - 2, e.Item.Height);
-        Color fill = (e.Item.Selected && e.Item.Enabled)
-            ? Theme.PrimaryInk
-            : Theme.PaperBackground;
+        Brush brush = (e.Item.Selected && e.Item.Enabled)
+            ? Theme.InkBrush
+            : Theme.PaperBrush;
 
-        using var brush = new SolidBrush(fill);
         e.Graphics.FillRectangle(brush, rect);
     }
 
@@ -424,33 +424,30 @@ public sealed class EditorialMenuRenderer : ToolStripProfessionalRenderer
         g.SmoothingMode = SmoothingMode.None;
 
         bool inverted = e.Item.Selected && e.Item.Enabled;
-        Color inkColor = !e.Item.Enabled
-            ? Theme.MutedGraphite
+        Pen boxPen = !e.Item.Enabled
+            ? Theme.MutedPen
             : inverted
-                ? Theme.PaperBackground
-                : Theme.PrimaryInk;
+                ? Theme.PaperPen
+                : Theme.InkPen;
 
-        Color fillColor = !e.Item.Enabled
-            ? Theme.MutedGraphite
+        Brush fillBrush = !e.Item.Enabled
+            ? Theme.MutedBrush
             : inverted
-                ? Theme.PaperBackground
-                : Theme.StampAccent;
+                ? Theme.PaperBrush
+                : Theme.AccentBrush;
 
         int boxSize = 10;
         int x = e.ImageRectangle.X + Math.Max(0, (e.ImageRectangle.Width - boxSize) / 2);
         int y = e.ImageRectangle.Y + Math.Max(0, (e.ImageRectangle.Height - boxSize) / 2);
 
-        using var pen = new Pen(inkColor, 1f);
-        using var brush = new SolidBrush(fillColor);
-        g.DrawRectangle(pen, x, y, boxSize - 1, boxSize - 1);
-        g.FillRectangle(brush, x + 2, y + 2, boxSize - 4, boxSize - 4);
+        g.DrawRectangle(boxPen, x, y, boxSize - 1, boxSize - 1);
+        g.FillRectangle(fillBrush, x + 2, y + 2, boxSize - 4, boxSize - 4);
     }
 
     protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
     {
         int y = e.Item.Height / 2;
-        using var pen = new Pen(Theme.HairlineRule, 1f);
-        e.Graphics.DrawLine(pen, 8, y, e.Item.Width - 9, y);
+        e.Graphics.DrawLine(Theme.RulePen, 8, y, e.Item.Width - 9, y);
     }
 
     private sealed class EditorialColorTable : ProfessionalColorTable

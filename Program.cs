@@ -3,6 +3,7 @@ namespace SmartDownloads;
 internal static class Program
 {
     private const string SingleInstanceMutexName = @"Local\SmartDownloads_SingleInstance";
+    private const string ShowLedgerEventName = @"Local\SmartDownloads_ShowLedger";
     private static readonly object CrashLogLock = new();
 
     [STAThread]
@@ -16,6 +17,7 @@ internal static class Program
         using var singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool isFirstInstance);
         if (!isFirstInstance)
         {
+            SignalRunningInstanceToShowLedger();
             return;
         }
 
@@ -25,13 +27,27 @@ internal static class Program
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            using var showLedgerSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowLedgerEventName);
             var organizer = new OrganizerService();
-            using var context = new TrayAppContext(organizer);
+            using var context = new TrayAppContext(organizer, showLedgerSignal);
             Application.Run(context);
         }
         catch (Exception ex)
         {
             LogCrash("Fatal Startup/Runtime Exception", ex);
+        }
+    }
+
+    private static void SignalRunningInstanceToShowLedger()
+    {
+        try
+        {
+            using var showLedgerSignal = EventWaitHandle.OpenExisting(ShowLedgerEventName);
+            showLedgerSignal.Set();
+        }
+        catch
+        {
+            // Running instance may still be starting up or exiting; exit quietly.
         }
     }
 

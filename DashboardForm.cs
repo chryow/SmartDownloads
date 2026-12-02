@@ -16,6 +16,7 @@ public sealed class DashboardForm : Form
     private readonly OrganizerService _organizer;
     private readonly Action _openRulesAction;
     private readonly Action _openDownloadsAction;
+    private readonly Action<MoveRecord> _revealEntryAction;
     private readonly Action<string>? _notifyAction;
 
     private readonly Font _mastheadFont;
@@ -41,11 +42,13 @@ public sealed class DashboardForm : Form
         OrganizerService organizer,
         Action openRulesAction,
         Action openDownloadsAction,
+        Action<MoveRecord> revealEntryAction,
         Action<string>? notifyAction = null)
     {
         _organizer = organizer;
         _openRulesAction = openRulesAction;
         _openDownloadsAction = openDownloadsAction;
+        _revealEntryAction = revealEntryAction;
         _notifyAction = notifyAction;
 
         _mastheadFont = Theme.CreateMastheadFont(11.5f);
@@ -89,6 +92,11 @@ public sealed class DashboardForm : Form
         _pauseButton.Click += (_, _) => _organizer.TogglePause();
 
         _ledgerControl = new ReceiptLedgerControl(_ledgerFont);
+        _ledgerControl.EntryClicked += (_, entry) =>
+        {
+            Hide();
+            _revealEntryAction(entry);
+        };
 
         _undoLink = new EditorialLinkButton
         {
@@ -171,6 +179,15 @@ public sealed class DashboardForm : Form
         if (keyData == Keys.Escape)
         {
             Hide();
+            return true;
+        }
+
+        if (keyData == (Keys.Control | Keys.Z))
+        {
+            if (_organizer.CanUndo)
+            {
+                OnUndoClicked(this, EventArgs.Empty);
+            }
             return true;
         }
 
@@ -284,12 +301,7 @@ public sealed class DashboardForm : Form
 
     private void OnOrganizerChanged(object? sender, EventArgs e)
     {
-        if (IsDisposed)
-        {
-            return;
-        }
-
-        if (!IsHandleCreated)
+        if (IsDisposed || !IsHandleCreated)
         {
             return;
         }
@@ -337,37 +349,32 @@ public sealed class DashboardForm : Form
         int footerH = LogicalToDeviceUnits(FooterHeight);
         int padX = LogicalToDeviceUnits(14);
 
-        using var paperBrush = new SolidBrush(Theme.PaperBackground);
-        using var surfaceBrush = new SolidBrush(Theme.SecondarySurface);
-        using var inkPen = new Pen(Theme.PrimaryInk, 1f);
-        using var dashedPen = Theme.CreateDashedReceiptPen();
-
         // Base paper fill
-        g.FillRectangle(paperBrush, ClientRectangle);
+        g.FillRectangle(Theme.PaperBrush, ClientRectangle);
 
         // 1. Masthead Header (#EFECE6 band + bottom 1px #1A1A1A rule)
         var headerRect = new Rectangle(1, 1, w - 2, headerH);
-        g.FillRectangle(surfaceBrush, headerRect);
+        g.FillRectangle(Theme.SurfaceBrush, headerRect);
         int headerRuleY = 1 + headerH;
-        g.DrawLine(inkPen, 1, headerRuleY, w - 2, headerRuleY);
+        g.DrawLine(Theme.InkPen, 1, headerRuleY, w - 2, headerRuleY);
 
         PaintMastheadContent(g, headerRect, padX);
 
         // 2. Action Bar bottom divider (dashed receipt-style hairline)
         int actionRuleY = headerRuleY + 1 + actionH;
-        g.DrawLine(dashedPen, 1 + padX, actionRuleY, w - 2 - padX, actionRuleY);
+        g.DrawLine(Theme.DashedReceiptPen, 1 + padX, actionRuleY, w - 2 - padX, actionRuleY);
 
         // 3. Footer / Colophon (#EFECE6 band + top 1px #1A1A1A rule)
         int footerTop = h - 1 - footerH;
         int footerRuleY = footerTop - 1;
-        g.DrawLine(inkPen, 1, footerRuleY, w - 2, footerRuleY);
+        g.DrawLine(Theme.InkPen, 1, footerRuleY, w - 2, footerRuleY);
         var footerRect = new Rectangle(1, footerTop, w - 2, footerH);
-        g.FillRectangle(surfaceBrush, footerRect);
+        g.FillRectangle(Theme.SurfaceBrush, footerRect);
 
         PaintFooterSeparatorsAndCredit(g, footerRect);
 
         // Outer 1px solid #1A1A1A window border
-        g.DrawRectangle(inkPen, 0, 0, w - 1, h - 1);
+        g.DrawRectangle(Theme.InkPen, 0, 0, w - 1, h - 1);
     }
 
     private void PaintMastheadContent(Graphics g, Rectangle headerRect, int padX)
@@ -386,9 +393,12 @@ public sealed class DashboardForm : Form
             Theme.PrimaryInk,
             flags);
 
+        int todayCount = _organizer.TodayMoveCount;
+        string subtitle = todayCount > 0 ? $"FILE LEDGER · {todayCount} TODAY" : "FILE LEDGER";
+
         TextRenderer.DrawText(
             g,
-            "FILE LEDGER",
+            subtitle,
             _subtitleFont,
             new Point(titleX + 1, titleTop + titleSize.Height + LogicalToDeviceUnits(2)),
             Theme.MutedGraphite,
@@ -471,6 +481,7 @@ public sealed class DashboardForm : Form
     /// <summary>
     /// Custom double-buffered scrollable receipt ledger control with a flat editorial ink scrollbar.
     /// Renders tabular rows: "14:32  invoice_final.pdf  ->  DOCUMENTS/" separated by 1px hairline rules.
+    /// Clicking any entry reveals the file in Windows Explorer.
     /// </summary>
     private sealed class ReceiptLedgerControl : Control
     {
@@ -486,6 +497,8 @@ public sealed class DashboardForm : Form
         private bool _draggingThumb;
         private int _dragStartY;
         private int _dragStartOffset;
+
+        public event EventHandler<MoveRecord>? EntryClicked;
 
         public ReceiptLedgerControl(Font font)
         {
@@ -506,6 +519,10 @@ public sealed class DashboardForm : Form
         {
             _entries = entries;
             ClampScroll();
+            if (_hoveredIndex >= _entries.Count)
+            {
+                _hoveredIndex = -1;
+            }
             Invalidate();
         }
 
@@ -517,6 +534,17 @@ public sealed class DashboardForm : Form
         private void ClampScroll()
         {
             _scrollOffset = Math.Max(0, Math.Min(_scrollOffset, MaxScrollOffset));
+        }
+
+        private bool IsOverScrollbar(Point location)
+        {
+            if (!NeedsScrollbar)
+            {
+                return false;
+            }
+
+            Rectangle hitTrack = Rectangle.Inflate(GetScrollbarTrackRect(), LogicalToDeviceUnits(4), 0);
+            return hitTrack.Contains(location);
         }
 
         protected override void OnResize(EventArgs e)
@@ -562,6 +590,7 @@ public sealed class DashboardForm : Form
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
+            Cursor = Cursors.Default;
             if (_hoveredIndex != -1)
             {
                 _hoveredIndex = -1;
@@ -573,51 +602,62 @@ public sealed class DashboardForm : Form
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left || !NeedsScrollbar)
+            if (e.Button != MouseButtons.Left)
             {
                 return;
             }
 
-            Rectangle track = GetScrollbarTrackRect();
-            Rectangle hitTrack = Rectangle.Inflate(track, LogicalToDeviceUnits(4), 0);
-            if (!hitTrack.Contains(e.Location))
+            if (IsOverScrollbar(e.Location))
             {
-                return;
-            }
-
-            Rectangle thumb = GetScrollbarThumbRect(track);
-            if (thumb.Contains(e.Location))
-            {
-                _draggingThumb = true;
-                _dragStartY = e.Y;
-                _dragStartOffset = _scrollOffset;
-            }
-            else
-            {
-                double ratio = Math.Clamp((e.Y - track.Top) / (double)Math.Max(1, track.Height), 0.0, 1.0);
-                _scrollOffset = (int)Math.Round(ratio * MaxScrollOffset);
-                ClampScroll();
-                Invalidate();
+                Rectangle track = GetScrollbarTrackRect();
+                Rectangle thumb = GetScrollbarThumbRect(track);
+                if (thumb.Contains(e.Location))
+                {
+                    _draggingThumb = true;
+                    _dragStartY = e.Y;
+                    _dragStartOffset = _scrollOffset;
+                }
+                else
+                {
+                    double ratio = Math.Clamp((e.Y - track.Top) / (double)Math.Max(1, track.Height), 0.0, 1.0);
+                    _scrollOffset = (int)Math.Round(ratio * MaxScrollOffset);
+                    ClampScroll();
+                    Invalidate();
+                }
             }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            bool wasDragging = _draggingThumb;
             _draggingThumb = false;
+
+            if (!wasDragging && e.Button == MouseButtons.Left && !IsOverScrollbar(e.Location))
+            {
+                int idx = HitTestRow(e.Location);
+                if (idx >= 0 && idx < _entries.Count)
+                {
+                    EntryClicked?.Invoke(this, _entries[idx]);
+                }
+            }
+        }
+
+        private int HitTestRow(Point location)
+        {
+            if (_entries.Count == 0 || !ClientRectangle.Contains(location) || IsOverScrollbar(location))
+            {
+                return -1;
+            }
+
+            int idx = (location.Y + _scrollOffset) / RowHeightPx;
+            return (idx >= 0 && idx < _entries.Count) ? idx : -1;
         }
 
         private void UpdateHoveredIndex(Point location)
         {
-            int newIndex = -1;
-            if (_entries.Count > 0 && ClientRectangle.Contains(location))
-            {
-                int idx = (location.Y + _scrollOffset) / RowHeightPx;
-                if (idx >= 0 && idx < _entries.Count)
-                {
-                    newIndex = idx;
-                }
-            }
+            int newIndex = HitTestRow(location);
+            Cursor = newIndex >= 0 ? Cursors.Hand : Cursors.Default;
 
             if (newIndex != _hoveredIndex)
             {
@@ -627,7 +667,7 @@ public sealed class DashboardForm : Form
                     MoveRecord entry = _entries[_hoveredIndex];
                     _toolTip.SetToolTip(
                         this,
-                        $"{entry.Timestamp:HH:mm:ss}  {entry.FileName} -> {entry.FolderName}/");
+                        $"{entry.Timestamp:HH:mm:ss}  {entry.FileName} -> {entry.FolderName}/\nClick to reveal in Explorer");
                 }
                 else
                 {
@@ -669,8 +709,7 @@ public sealed class DashboardForm : Form
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.None;
 
-            using var paperBrush = new SolidBrush(Theme.PaperBackground);
-            g.FillRectangle(paperBrush, ClientRectangle);
+            g.FillRectangle(Theme.PaperBrush, ClientRectangle);
 
             if (_entries.Count == 0)
             {
@@ -699,9 +738,6 @@ public sealed class DashboardForm : Form
             Size arrowSize = TextRenderer.MeasureText(g, " -> ", _font, Size.Empty, baseFlags);
             int colGap = LogicalToDeviceUnits(10);
 
-            using var rulePen = new Pen(Theme.HairlineRule, 1f);
-            using var hoverBrush = new SolidBrush(Theme.SecondarySurface);
-
             for (int i = firstVisible; i <= lastVisible; i++)
             {
                 MoveRecord entry = _entries[i];
@@ -710,7 +746,7 @@ public sealed class DashboardForm : Form
 
                 if (i == _hoveredIndex)
                 {
-                    g.FillRectangle(hoverBrush, rowRect);
+                    g.FillRectangle(Theme.SurfaceBrush, rowRect);
                 }
 
                 string timeText = entry.Timestamp.ToString("HH:mm");
@@ -763,7 +799,7 @@ public sealed class DashboardForm : Form
                 if (i < _entries.Count - 1)
                 {
                     int ruleY = y + rowH - 1;
-                    g.DrawLine(rulePen, padX, ruleY, ClientSize.Width - rightReserve, ruleY);
+                    g.DrawLine(Theme.RulePen, padX, ruleY, ClientSize.Width - rightReserve, ruleY);
                 }
             }
 
@@ -771,10 +807,8 @@ public sealed class DashboardForm : Form
             {
                 Rectangle track = GetScrollbarTrackRect();
                 Rectangle thumb = GetScrollbarThumbRect(track);
-                using var trackBrush = new SolidBrush(Theme.SecondarySurface);
-                using var thumbBrush = new SolidBrush(Theme.PrimaryInk);
-                g.FillRectangle(trackBrush, track);
-                g.FillRectangle(thumbBrush, thumb);
+                g.FillRectangle(Theme.SurfaceBrush, track);
+                g.FillRectangle(Theme.InkBrush, thumb);
             }
         }
 

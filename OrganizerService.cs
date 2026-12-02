@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text.Json;
 
 namespace SmartDownloads;
@@ -23,7 +24,12 @@ public sealed class OrganizerService : IDisposable
 {
     private const int MaxRetryAttempts = 5;
     private const int RetryDelayMs = 1500;
+    private const int SizeStabilityDelayMs = 150;
+    private const int RulesReloadDebounceMs = 400;
     private const int MaxHistoryEntries = 200;
+    private const int MaxConcurrentMoves = 4;
+    private const long MaxLogBytes = 512 * 1024;
+    private const long RetainedLogBytes = 256 * 1024;
 
     private static readonly HashSet<string> IgnoredExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -32,6 +38,13 @@ public sealed class OrganizerService : IDisposable
         ".tmp",
         ".download",
         ".opdownload"
+    };
+
+    private static readonly HashSet<string> IgnoredFileNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "desktop.ini",
+        "thumbs.db",
+        ".ds_store"
     };
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -45,14 +58,18 @@ public sealed class OrganizerService : IDisposable
     private readonly object _historyLock = new();
     private readonly object _moveLock = new();
     private readonly object _logLock = new();
+    private readonly object _rulesDebounceLock = new();
 
     private readonly ConcurrentDictionary<string, byte> _inFlightPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTime> _suppressedUndoPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<MoveRecord> _history = new();
+    private readonly SemaphoreSlim _concurrencyGate = new(MaxConcurrentMoves, MaxConcurrentMoves);
     private readonly CancellationTokenSource _cts = new();
 
     private Dictionary<string, string> _extensionToFolder = new(StringComparer.OrdinalIgnoreCase);
     private FileSystemWatcher? _watcher;
+    private FileSystemWatcher? _rulesWatcher;
+    private CancellationTokenSource? _rulesReloadDebounceCts;
     private bool _isPaused;
     private bool _disposed;
 
@@ -77,6 +94,26 @@ public sealed class OrganizerService : IDisposable
         }
     }
 
+    public int TodayMoveCount
+    {
+        get
+        {
+            DateTime today = DateTime.Today;
+            lock (_historyLock)
+            {
+                int count = 0;
+                for (int i = 0; i < _history.Count; i++)
+                {
+                    if (_history[i].Timestamp.Date == today)
+                    {
+                        count++;
+                    }
+                }
+                return count;
+            }
+        }
+    }
+
     public int RuleCount
     {
         get
@@ -94,6 +131,9 @@ public sealed class OrganizerService : IDisposable
     /// <summary>Raised whenever watching is paused or resumed.</summary>
     public event EventHandler? StateChanged;
 
+    /// <summary>Raised whenever rules.json is auto-reloaded after an edit.</summary>
+    public event EventHandler<string>? RulesReloaded;
+
     public OrganizerService()
     {
         string baseDir = AppContext.BaseDirectory;
@@ -105,10 +145,11 @@ public sealed class OrganizerService : IDisposable
 
         EnsureRulesFileExists();
         LoadRules(out _);
+        RestoreHistoryFromLog();
     }
 
     /// <summary>
-    /// Starts monitoring the Downloads folder for new and renamed files.
+    /// Starts monitoring the Downloads folder and rules.json for live changes.
     /// </summary>
     public void Start()
     {
@@ -136,7 +177,75 @@ public sealed class OrganizerService : IDisposable
         _watcher.Error += OnWatcherError;
         _watcher.EnableRaisingEvents = !IsPaused;
 
+        StartRulesWatcher();
+
         Log("INFO", $"Started watching '{DownloadsPath}' with {RuleCount} extension rules.");
+    }
+
+    private void StartRulesWatcher()
+    {
+        string? rulesDir = Path.GetDirectoryName(RulesFilePath);
+        if (string.IsNullOrEmpty(rulesDir) || !Directory.Exists(rulesDir))
+        {
+            return;
+        }
+
+        _rulesWatcher = new FileSystemWatcher(rulesDir, Path.GetFileName(RulesFilePath))
+        {
+            IncludeSubdirectories = false,
+            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size
+        };
+
+        _rulesWatcher.Changed += OnRulesFileChanged;
+        _rulesWatcher.Created += OnRulesFileChanged;
+        _rulesWatcher.Renamed += OnRulesFileChanged;
+        _rulesWatcher.EnableRaisingEvents = true;
+    }
+
+    private void OnRulesFileChanged(object sender, FileSystemEventArgs e)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        CancellationTokenSource debounceCts;
+        lock (_rulesDebounceLock)
+        {
+            _rulesReloadDebounceCts?.Cancel();
+            _rulesReloadDebounceCts?.Dispose();
+            debounceCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            _rulesReloadDebounceCts = debounceCts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(RulesReloadDebounceMs, debounceCts.Token).ConfigureAwait(false);
+                if (_disposed || !File.Exists(RulesFilePath))
+                {
+                    return;
+                }
+
+                if (LoadRules(out string statusMessage))
+                {
+                    RulesReloaded?.Invoke(this, $"Rules auto-reloaded: {statusMessage}");
+                }
+                else
+                {
+                    RulesReloaded?.Invoke(this, statusMessage);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Superseded by a newer file save event or shutdown.
+            }
+            catch (Exception ex)
+            {
+                Log("ERROR", $"Auto-reload of rules.json failed: {ex.Message}");
+            }
+        });
     }
 
     /// <summary>
@@ -200,7 +309,7 @@ public sealed class OrganizerService : IDisposable
         var tasks = new List<Task<bool>>(files.Length);
         foreach (string file in files)
         {
-            tasks.Add(ProcessFileWithRetryAsync(file, linkedCts.Token));
+            tasks.Add(ProcessFileWithRetryAsync(file, verifySizeStability: false, linkedCts.Token));
         }
 
         bool[] results = await Task.WhenAll(tasks).ConfigureAwait(false);
@@ -393,6 +502,107 @@ public sealed class OrganizerService : IDisposable
         }
     }
 
+    private void RestoreHistoryFromLog()
+    {
+        if (!File.Exists(LogFilePath))
+        {
+            return;
+        }
+
+        try
+        {
+            var restored = new List<MoveRecord>();
+            foreach (string line in File.ReadLines(LogFilePath))
+            {
+                if (line.Length < 28 || line[0] != '[' || line[20] != ']')
+                {
+                    continue;
+                }
+
+                if (!DateTime.TryParseExact(
+                        line.AsSpan(1, 19),
+                        "yyyy-MM-dd HH:mm:ss",
+                        CultureInfo.InvariantCulture,
+                        DateTimeStyles.None,
+                        out DateTime timestamp))
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<char> body = line.AsSpan(22);
+                if (body.StartsWith("MOVE  ", StringComparison.Ordinal))
+                {
+                    string payload = body.Slice(6).ToString();
+                    int arrowIdx = payload.IndexOf(" -> ", StringComparison.Ordinal);
+                    if (arrowIdx <= 0)
+                    {
+                        continue;
+                    }
+
+                    string srcName = payload[..arrowIdx];
+                    string dstRel = payload[(arrowIdx + 4)..];
+                    int slashIdx = dstRel.IndexOf('\\');
+                    if (slashIdx <= 0 || slashIdx >= dstRel.Length - 1)
+                    {
+                        continue;
+                    }
+
+                    string folder = dstRel[..slashIdx];
+                    string dstName = dstRel[(slashIdx + 1)..];
+                    restored.Add(new MoveRecord(
+                        Path.Combine(DownloadsPath, srcName),
+                        Path.Combine(DownloadsPath, folder, dstName),
+                        timestamp,
+                        folder));
+                }
+                else if (body.StartsWith("UNDO  ", StringComparison.Ordinal))
+                {
+                    string payload = body.Slice(6).ToString();
+                    int arrowIdx = payload.IndexOf(" -> ", StringComparison.Ordinal);
+                    if (arrowIdx <= 0)
+                    {
+                        continue;
+                    }
+
+                    string dstRel = payload[..arrowIdx];
+                    int slashIdx = dstRel.IndexOf('\\');
+                    if (slashIdx <= 0 || slashIdx >= dstRel.Length - 1)
+                    {
+                        continue;
+                    }
+
+                    string folder = dstRel[..slashIdx];
+                    string dstName = dstRel[(slashIdx + 1)..];
+
+                    for (int i = restored.Count - 1; i >= 0; i--)
+                    {
+                        if (string.Equals(restored[i].FolderName, folder, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(restored[i].FileName, dstName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            restored.RemoveAt(i);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (restored.Count > MaxHistoryEntries)
+            {
+                restored.RemoveRange(0, restored.Count - MaxHistoryEntries);
+            }
+
+            lock (_historyLock)
+            {
+                _history.Clear();
+                _history.AddRange(restored);
+            }
+        }
+        catch
+        {
+            // Never prevent startup if organizer.log contains unreadable data.
+        }
+    }
+
     private static string SanitizeFolderName(string rawName)
     {
         string trimmed = rawName.Trim();
@@ -415,6 +625,42 @@ public sealed class OrganizerService : IDisposable
         }
 
         return trimmed;
+    }
+
+    private static bool IsIgnoredSystemOrTempFile(string filePath)
+    {
+        string fileName = Path.GetFileName(filePath);
+        if (string.IsNullOrEmpty(fileName))
+        {
+            return true;
+        }
+
+        // Ignore Office temp lock files (~$report.docx) and Windows/macOS metadata files.
+        if (fileName.StartsWith("~$", StringComparison.Ordinal) || IgnoredFileNames.Contains(fileName))
+        {
+            return true;
+        }
+
+        string extension = Path.GetExtension(fileName);
+        if (string.IsNullOrEmpty(extension) || IgnoredExtensions.Contains(extension))
+        {
+            return true;
+        }
+
+        try
+        {
+            FileAttributes attrs = File.GetAttributes(filePath);
+            if ((attrs & FileAttributes.System) != 0)
+            {
+                return true;
+            }
+        }
+        catch
+        {
+            // File may have been deleted or momentarily inaccessible; retry loop handles existence.
+        }
+
+        return false;
     }
 
     private void OnFileEvent(object sender, FileSystemEventArgs e)
@@ -450,7 +696,7 @@ public sealed class OrganizerService : IDisposable
         {
             try
             {
-                await ProcessFileWithRetryAsync(fullPath, _cts.Token).ConfigureAwait(false);
+                await ProcessFileWithRetryAsync(fullPath, verifySizeStability: true, _cts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -463,7 +709,7 @@ public sealed class OrganizerService : IDisposable
         });
     }
 
-    private async Task<bool> ProcessFileWithRetryAsync(string filePath, CancellationToken ct)
+    private async Task<bool> ProcessFileWithRetryAsync(string filePath, bool verifySizeStability, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(filePath) || Directory.Exists(filePath))
         {
@@ -481,12 +727,12 @@ public sealed class OrganizerService : IDisposable
             return false;
         }
 
-        string extension = Path.GetExtension(filePath);
-        if (string.IsNullOrEmpty(extension) || IgnoredExtensions.Contains(extension))
+        if (IsIgnoredSystemOrTempFile(filePath))
         {
             return false;
         }
 
+        string extension = Path.GetExtension(filePath);
         string? targetFolder = ResolveTargetFolder(extension);
         if (targetFolder is null)
         {
@@ -498,6 +744,7 @@ public sealed class OrganizerService : IDisposable
             return false;
         }
 
+        await _concurrencyGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             for (int attempt = 1; attempt <= MaxRetryAttempts; attempt++)
@@ -509,7 +756,7 @@ public sealed class OrganizerService : IDisposable
                     return false;
                 }
 
-                if (IsFileUnlocked(filePath))
+                if (await IsFileReadyAsync(filePath, verifySizeStability, isFinalAttempt: attempt == MaxRetryAttempts, ct).ConfigureAwait(false))
                 {
                     try
                     {
@@ -553,14 +800,62 @@ public sealed class OrganizerService : IDisposable
 
             if (File.Exists(filePath))
             {
-                Log("ERROR", $"Could not move '{Path.GetFileName(filePath)}' after {MaxRetryAttempts} attempts (file remained locked).");
+                Log("ERROR", $"Could not move '{Path.GetFileName(filePath)}' after {MaxRetryAttempts} attempts (file remained locked or still writing).");
             }
 
             return false;
         }
         finally
         {
+            _concurrencyGate.Release();
             _inFlightPaths.TryRemove(filePath, out _);
+        }
+    }
+
+    private static async Task<bool> IsFileReadyAsync(string filePath, bool verifySizeStability, bool isFinalAttempt, CancellationToken ct)
+    {
+        if (!IsFileUnlocked(filePath))
+        {
+            return false;
+        }
+
+        long initialSize;
+        try
+        {
+            initialSize = new FileInfo(filePath).Length;
+        }
+        catch
+        {
+            return false;
+        }
+
+        // Wait on 0-byte placeholders during early attempts (common with browser/Office/Teams exports),
+        // while still allowing genuinely empty files to organize on the final attempt.
+        if (initialSize == 0 && !isFinalAttempt)
+        {
+            return false;
+        }
+
+        if (!verifySizeStability)
+        {
+            return true;
+        }
+
+        await Task.Delay(SizeStabilityDelayMs, ct).ConfigureAwait(false);
+
+        if (!File.Exists(filePath) || !IsFileUnlocked(filePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            long currentSize = new FileInfo(filePath).Length;
+            return currentSize == initialSize;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -659,12 +954,53 @@ public sealed class OrganizerService : IDisposable
             try
             {
                 File.AppendAllText(LogFilePath, line);
+                TrimLogIfOversized();
             }
             catch
             {
                 // Avoid crashing the background utility if the log file is momentarily locked.
             }
         }
+    }
+
+    private void TrimLogIfOversized()
+    {
+        var info = new FileInfo(LogFilePath);
+        if (!info.Exists || info.Length <= MaxLogBytes)
+        {
+            return;
+        }
+
+        byte[] tail;
+        using (var fs = new FileStream(LogFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            long startOffset = Math.Max(0, fs.Length - RetainedLogBytes);
+            fs.Seek(startOffset, SeekOrigin.Begin);
+            tail = new byte[fs.Length - startOffset];
+            int totalRead = 0;
+            while (totalRead < tail.Length)
+            {
+                int read = fs.Read(tail, totalRead, tail.Length - totalRead);
+                if (read == 0)
+                {
+                    break;
+                }
+                totalRead += read;
+            }
+
+            int firstNewline = Array.IndexOf(tail, (byte)'\n');
+            int sliceStart = (firstNewline >= 0 && firstNewline + 1 < totalRead) ? firstNewline + 1 : 0;
+            int sliceLen = totalRead - sliceStart;
+
+            if (sliceLen > 0)
+            {
+                byte[] trimmed = new byte[sliceLen];
+                Buffer.BlockCopy(tail, sliceStart, trimmed, 0, sliceLen);
+                tail = trimmed;
+            }
+        }
+
+        File.WriteAllBytes(LogFilePath, tail);
     }
 
     private void ThrowIfDisposed()
@@ -682,6 +1018,23 @@ public sealed class OrganizerService : IDisposable
         _disposed = true;
         _cts.Cancel();
 
+        lock (_rulesDebounceLock)
+        {
+            _rulesReloadDebounceCts?.Cancel();
+            _rulesReloadDebounceCts?.Dispose();
+            _rulesReloadDebounceCts = null;
+        }
+
+        if (_rulesWatcher is not null)
+        {
+            _rulesWatcher.EnableRaisingEvents = false;
+            _rulesWatcher.Changed -= OnRulesFileChanged;
+            _rulesWatcher.Created -= OnRulesFileChanged;
+            _rulesWatcher.Renamed -= OnRulesFileChanged;
+            _rulesWatcher.Dispose();
+            _rulesWatcher = null;
+        }
+
         if (_watcher is not null)
         {
             _watcher.EnableRaisingEvents = false;
@@ -692,6 +1045,7 @@ public sealed class OrganizerService : IDisposable
             _watcher = null;
         }
 
+        _concurrencyGate.Dispose();
         _cts.Dispose();
     }
 }

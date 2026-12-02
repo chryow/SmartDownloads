@@ -5,7 +5,7 @@ namespace SmartDownloads;
 
 /// <summary>
 /// Manages the system tray icon, Editorial E-Ink context menu, startup registration,
-/// and the compact receipt ledger popup lifecycle.
+/// single-instance activation signaling, and the compact receipt ledger popup lifecycle.
 /// </summary>
 public sealed class TrayAppContext : ApplicationContext
 {
@@ -20,6 +20,7 @@ public sealed class TrayAppContext : ApplicationContext
     private readonly Icon _activeIcon;
     private readonly Icon _pausedIcon;
     private readonly SynchronizationContext? _uiContext;
+    private readonly RegisteredWaitHandle? _relaunchWaitRegistration;
 
     private readonly ToolStripMenuItem _pauseMenuItem;
     private readonly ToolStripMenuItem _undoMenuItem;
@@ -27,7 +28,7 @@ public sealed class TrayAppContext : ApplicationContext
 
     private bool _isDisposed;
 
-    public TrayAppContext(OrganizerService organizer)
+    public TrayAppContext(OrganizerService organizer, EventWaitHandle? showLedgerSignal = null)
     {
         _organizer = organizer;
         _menuFont = Theme.CreateMonoFont(8.5f);
@@ -38,6 +39,7 @@ public sealed class TrayAppContext : ApplicationContext
             _organizer,
             OpenRulesFile,
             OpenDownloadsFolder,
+            RevealEntryInExplorer,
             ShowBalloon);
 
         _uiContext = SynchronizationContext.Current;
@@ -97,6 +99,17 @@ public sealed class TrayAppContext : ApplicationContext
 
         _organizer.StateChanged += OnOrganizerStateChanged;
         _organizer.HistoryChanged += OnOrganizerStateChanged;
+        _organizer.RulesReloaded += OnRulesAutoReloaded;
+
+        if (showLedgerSignal is not null)
+        {
+            _relaunchWaitRegistration = ThreadPool.RegisterWaitForSingleObject(
+                showLedgerSignal,
+                OnRelaunchSignaled,
+                state: null,
+                millisecondsTimeOutInterval: Timeout.Infinite,
+                executeOnlyOnce: false);
+        }
 
         SyncMenuAndTrayState();
         _organizer.Start();
@@ -113,6 +126,31 @@ public sealed class TrayAppContext : ApplicationContext
         };
         item.Click += onClick;
         return item;
+    }
+
+    private void OnRelaunchSignaled(object? state, bool timedOut)
+    {
+        if (timedOut || _isDisposed)
+        {
+            return;
+        }
+
+        void ShowLedger()
+        {
+            if (!_isDisposed)
+            {
+                _dashboard.ShowNearTray();
+            }
+        }
+
+        if (_uiContext is not null)
+        {
+            _uiContext.Post(_ => ShowLedger(), null);
+        }
+        else
+        {
+            ShowLedger();
+        }
     }
 
     private void OnTrayIconMouseClick(object? sender, MouseEventArgs e)
@@ -161,6 +199,11 @@ public sealed class TrayAppContext : ApplicationContext
         ShowBalloon(statusMessage);
     }
 
+    private void OnRulesAutoReloaded(object? sender, string statusMessage)
+    {
+        ShowBalloon(statusMessage);
+    }
+
     private void OnToggleStartupClicked(object? sender, EventArgs e)
     {
         bool enable = !IsStartupEnabled();
@@ -199,6 +242,42 @@ public sealed class TrayAppContext : ApplicationContext
 
         _notifyIcon.Icon = paused ? _pausedIcon : _activeIcon;
         _notifyIcon.Text = paused ? "SmartDownloads — Paused" : "SmartDownloads — Active";
+    }
+
+    private void RevealEntryInExplorer(MoveRecord entry)
+    {
+        try
+        {
+            if (File.Exists(entry.DestinationPath))
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = $"/select,\"{entry.DestinationPath}\"",
+                    UseShellExecute = true
+                });
+                return;
+            }
+
+            string? folderPath = Path.GetDirectoryName(entry.DestinationPath);
+            if (!string.IsNullOrEmpty(folderPath) && Directory.Exists(folderPath))
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = folderPath,
+                    UseShellExecute = true
+                });
+                ShowBalloon($"'{entry.FileName}' was moved or removed — opened {entry.FolderName}/ instead.");
+                return;
+            }
+
+            ShowBalloon($"'{entry.FileName}' no longer exists at {entry.FolderName}/.");
+        }
+        catch (Exception ex)
+        {
+            _organizer.Log("ERROR", $"Failed to reveal '{entry.FileName}' in Explorer: {ex.Message}");
+            ShowBalloon("Could not open Explorer for that file.");
+        }
     }
 
     private void OpenDownloadsFolder()
@@ -346,8 +425,11 @@ public sealed class TrayAppContext : ApplicationContext
         {
             _isDisposed = true;
 
+            _relaunchWaitRegistration?.Unregister(waitObject: null);
+
             _organizer.StateChanged -= OnOrganizerStateChanged;
             _organizer.HistoryChanged -= OnOrganizerStateChanged;
+            _organizer.RulesReloaded -= OnRulesAutoReloaded;
 
             _notifyIcon.Visible = false;
             _notifyIcon.MouseClick -= OnTrayIconMouseClick;
