@@ -8,11 +8,12 @@
     <Nullable>enable</Nullable>
     <AssemblyName>SmartDownloads</AssemblyName>
     <RootNamespace>SmartDownloads</RootNamespace>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>false</SelfContained>
     <DebugType>embedded</DebugType>
+    <DefaultItemExcludes>$(DefaultItemExcludes);SmartDownloads.Tests/**</DefaultItemExcludes>
   </PropertyGroup>
 
 </Project>

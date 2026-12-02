@@ -4,30 +4,41 @@ A lightweight, zero-dependency Windows system tray utility in C# (.NET 8 WinForm
 
 ## Features
 
-- **Corporate-Ready Folder Resolution & Recovery:** Queries Windows `FOLDERID_Downloads` (`SHGetKnownFolderPath`) to support OneDrive/IT-redirected Downloads folders, automatically self-heals `FileSystemWatcher` on error or laptop sleep/resume (`SystemEvents.PowerModeChanged`), and falls back to `%LOCALAPPDATA%\SmartDownloads` if launched from a read-only folder.
-- **Security Hardened:** Skips symlinks/reparse points, hidden, system, Office temp (`~$*`), and incomplete browser files (`.crdownload`, `.part`, `.tmp`, `.download`, `.opdownload`), blocks moves into symlinked target subfolders, validates replayed `organizer.log` paths strictly inside `Downloads`, reveals files via Win32 `SHOpenFolderAndSelectItems`, and validates that the `HKCU\...\Run` entry matches the current executable path.
-- **Exponential Backoff & Bounded Concurrency:** Uses `1s → 2s → 4s → 8s → 15s → 30s` (~60s total) lock & size-stability retries with a 4-task concurrency cap and collision-safe naming (` (1)`, ` (2)`).
-- **Pattern & Extension Rules (`rules.json`):** Supports optional filename glob `"patterns"` (e.g., `"Screenshot*": "Screenshots"`) evaluated before extension rules, live auto-reloads on save, keeps the last valid ruleset on JSON syntax errors, and displays a vermilion warning banner in the ledger until fixed.
-- **Interactive Receipt Ledger Popup:** Borderless `380x440` floating ledger with dynamic multi-monitor DPI rescaling, daily move counter, receipt date dividers (`— TODAY —`, `— YESTERDAY —`), strikethrough for moved/deleted files, left-click to reveal in Explorer, right-click row menu (`Reveal in Explorer`, `Undo This Move`, `Copy Path`), and `Ctrl+Z` undo.
-- **Safe Maintenance & Logging:** Includes a `Purge Old Installers (30d+)` menu item that sends old `/Installers` files to the Windows Recycle Bin, restores recent moves from `organizer.log` across restarts, auto-trims `organizer.log` at 512 KB, and logs unhandled exceptions to `crash.log`.
+- **Smarter Rules Engine (`rules.json`):**
+  - **Ignore Globs (`"ignore"`):** Evaluated first (default `["*_KEEP.*", "*.iso"]`); matched files are never moved.
+  - **Filename Patterns (`"patterns"`):** Wildcard patterns evaluated before extension rules (e.g., `"Screenshot*": "Screenshots/{YYYY-MM}"`).
+  - **Dynamic Date Tokens:** Supports `{YYYY}`, `{YYYY-MM}`, and `{YYYY-MM-DD}` inside target folder paths, resolved from each file's `LastWriteTime` with per-segment containment and symlink/reparse validation.
+  - **Configurable Recycle-Bin Purge (`"purge_days"`):** Sweeps configured folders (default `{"Installers": 30}`) via **Purge Old Files**, sending expired files safely to the Windows Recycle Bin.
+  - **Live Auto-Reload & Error Banner:** Auto-reloads on save, keeps the last valid ruleset on JSON syntax errors, and shows a clickable vermilion banner until fixed.
+- **Keyboard-First Editorial Ledger (`380x440`):**
+  - **Global Hotkey:** `Ctrl + Shift + D` toggles the receipt ledger from anywhere.
+  - **Dry-Run Sweep Confirmation:** Clicking `ORGANIZE NOW` previews matching files and opens an inline confirmation strip (`SWEEP N FILES -> M FOLDERS` with `CONFIRM` / `CANCEL`).
+  - **Batch Undo:** Sweeps share a `BatchId` persisted in `organizer.log`, enabling **Undo Last Sweep** (`Ctrl + Shift + Z` or tray/row menu) in addition to single-file undo (`Ctrl + Z` or per-row right-click).
+  - **Full Keyboard Navigation & Type-to-Filter:** `Up`/`Down` select rows, `Enter` reveals in Explorer, `Ctrl + C` copies path, typing or `Ctrl + F` opens the live filter bar, and `Esc` clears filter/confirmation before closing.
+  - **Receipt Export:** Footer `EXPORT` link (and tray menu) copies today's formatted receipt summary to the clipboard.
+- **Corporate Work-Laptop Security & Reliability:**
+  - Queries Windows `FOLDERID_Downloads` (`SHGetKnownFolderPath`) for OneDrive/IT-redirected Downloads folders.
+  - Blocks symlinks/reparse points, hidden/system files, Office temp (`~$*`), and incomplete browser downloads; validates all `organizer.log` replay paths strictly inside `Downloads`; reveals files via Win32 `SHOpenFolderAndSelectItems`; verifies `HKCU\...\Run` matches the current executable path.
+  - Self-heals `FileSystemWatcher` on error and sleep/resume (`SystemEvents.PowerModeChanged`), uses exponential backoff (`1s → 2s → 4s → 8s → 15s → 30s`), caps batch concurrency at 4, and falls back to `%LOCALAPPDATA%\SmartDownloads` when launched from a read-only folder.
 
-## Building Locally (Windows)
+## Testing & Building Locally (Windows)
 
-Requires the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
+Requires the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0). `SmartDownloads.csproj` itself has **zero NuGet dependencies**.
 
-**Compact (~230 KB, requires .NET 8 Desktop Runtime):**
 ```powershell
+# Run unit tests
+dotnet test SmartDownloads.Tests/SmartDownloads.Tests.csproj -c Release
+
+# Compact build (~295 KB, requires .NET 8 Desktop Runtime)
 dotnet publish SmartDownloads.csproj -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -o ./publish/compact
-```
 
-**Standalone (no .NET runtime install required — ideal for locked-down work laptops):**
-```powershell
+# Standalone build (~69 MB, zero runtime install required — ideal for locked-down work laptops)
 dotnet publish SmartDownloads.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o ./publish/standalone
 ```
 
 ## GitHub Actions CI/CD & Releases
 
-Pushing to `main` builds both `win-x64` artifacts on `windows-latest`. Pushing any `v*` tag (e.g., `v1.1.0`) automatically publishes a GitHub Release with:
+Pushing to `main` runs `SmartDownloads.Tests` and builds both `win-x64` artifacts on `windows-latest`. Pushing any `v*` tag (e.g., `v1.2.0`) automatically publishes a GitHub Release with:
 - `SmartDownloads-win-x64-compact.exe`
 - `SmartDownloads-win-x64-standalone.exe`
 - `SHA256SUMS.txt`

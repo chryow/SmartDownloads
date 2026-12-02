@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO.Enumeration;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Microsoft.VisualBasic.FileIO;
 using Microsoft.Win32;
@@ -15,14 +16,25 @@ public sealed record MoveRecord(
     string SourcePath,
     string DestinationPath,
     DateTime Timestamp,
-    string FolderName)
+    string FolderName,
+    string? BatchId = null)
 {
     public string FileName => Path.GetFileName(DestinationPath);
 }
 
 /// <summary>
+/// Represents a planned file move returned by a dry-run preview without modifying disk state.
+/// </summary>
+public sealed record PreviewMove(
+    string SourcePath,
+    string TargetFolder)
+{
+    public string FileName => Path.GetFileName(SourcePath);
+}
+
+/// <summary>
 /// Watches the user's Downloads folder and automatically organizes files into category subfolders
-/// based on filename pattern rules and extension mappings defined in rules.json.
+/// based on ignore globs, filename pattern rules, dynamic date tokens, and extension mappings in rules.json.
 /// </summary>
 public sealed class OrganizerService : IDisposable
 {
@@ -78,8 +90,14 @@ public sealed class OrganizerService : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly string _normalizedDownloadsPrefix;
 
+    private List<string> _ignorePatterns = new();
+    private List<(string Pattern, string FolderTemplate)> _patternRules = new();
     private Dictionary<string, string> _extensionToFolder = new(StringComparer.OrdinalIgnoreCase);
-    private List<(string Pattern, string Folder)> _patternRules = new();
+    private Dictionary<string, int> _purgeDaysByFolder = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Installers"] = 30
+    };
+
     private FileSystemWatcher? _watcher;
     private FileSystemWatcher? _rulesWatcher;
     private CancellationTokenSource? _rulesReloadDebounceCts;
@@ -116,6 +134,33 @@ public sealed class OrganizerService : IDisposable
             lock (_historyLock)
             {
                 return _history.Count > 0;
+            }
+        }
+    }
+
+    public bool CanUndoLastSweep => GetLastSweepBatchId() is not null;
+
+    public int LastSweepCount
+    {
+        get
+        {
+            lock (_historyLock)
+            {
+                string? batchId = GetLastSweepBatchIdLocked();
+                if (batchId is null)
+                {
+                    return 0;
+                }
+
+                int count = 0;
+                for (int i = 0; i < _history.Count; i++)
+                {
+                    if (string.Equals(_history[i].BatchId, batchId, StringComparison.Ordinal))
+                    {
+                        count++;
+                    }
+                }
+                return count;
             }
         }
     }
@@ -161,18 +206,31 @@ public sealed class OrganizerService : IDisposable
     public event EventHandler<string>? RulesReloaded;
 
     public OrganizerService()
+        : this(ResolveDownloadsPath(), AppPaths.RulesFilePath, AppPaths.LogFilePath)
     {
-        DownloadsPath = ResolveDownloadsPath();
-        _normalizedDownloadsPrefix = Path.GetFullPath(DownloadsPath)
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            + Path.DirectorySeparatorChar;
-
-        RulesFilePath = AppPaths.RulesFilePath;
-        LogFilePath = AppPaths.LogFilePath;
-
         if (AppPaths.UsingFallbackDataDirectory)
         {
             Log("INFO", $"Executable directory is read-only; storing config/logs in '{AppPaths.DataDirectory}'.");
+        }
+    }
+
+    /// <summary>
+    /// Creates an OrganizerService bound to explicit paths (used by automated unit tests and custom setups).
+    /// </summary>
+    public OrganizerService(string downloadsPath, string rulesFilePath, string logFilePath)
+    {
+        DownloadsPath = Path.GetFullPath(downloadsPath);
+        _normalizedDownloadsPrefix = DownloadsPath
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+
+        RulesFilePath = Path.GetFullPath(rulesFilePath);
+        LogFilePath = Path.GetFullPath(logFilePath);
+
+        string? rulesParent = Path.GetDirectoryName(RulesFilePath);
+        if (!string.IsNullOrEmpty(rulesParent))
+        {
+            Directory.CreateDirectory(rulesParent);
         }
 
         EnsureRulesFileExists();
@@ -222,7 +280,7 @@ public sealed class OrganizerService : IDisposable
         out IntPtr ppszPath);
 
     /// <summary>
-    /// Validates that a path canonically resolves strictly inside DownloadsPath (prevents path traversal).
+    /// Validates that a path canonically resolves strictly inside DownloadsPath (prevents traversal & prefix collisions).
     /// </summary>
     public bool IsPathStrictlyInsideDownloads(string candidatePath)
     {
@@ -468,7 +526,7 @@ public sealed class OrganizerService : IDisposable
     public void TogglePause() => SetPaused(!IsPaused);
 
     /// <summary>
-    /// Reloads pattern and extension rules from rules.json while keeping the previous ruleset on failure.
+    /// Reloads ignore, pattern, purge, and extension rules from rules.json while keeping the previous ruleset on failure.
     /// </summary>
     public bool ReloadRules(out string statusMessage)
     {
@@ -478,7 +536,50 @@ public sealed class OrganizerService : IDisposable
     }
 
     /// <summary>
-    /// Immediately sweeps all top-level files currently in Downloads and organizes matching ones.
+    /// Computes the planned moves for top-level files currently in Downloads without moving any files.
+    /// </summary>
+    public IReadOnlyList<PreviewMove> PreviewOrganizeExisting()
+    {
+        ThrowIfDisposed();
+
+        if (!Directory.Exists(DownloadsPath))
+        {
+            return Array.Empty<PreviewMove>();
+        }
+
+        string[] files;
+        try
+        {
+            files = Directory.GetFiles(DownloadsPath, "*", System.IO.SearchOption.TopDirectoryOnly);
+        }
+        catch (Exception ex)
+        {
+            Log("ERROR", $"Failed to preview Downloads folder: {ex.Message}");
+            return Array.Empty<PreviewMove>();
+        }
+
+        var planned = new List<PreviewMove>(files.Length);
+        foreach (string file in files)
+        {
+            if (Directory.Exists(file) || IsIgnoredSystemOrTempFile(file))
+            {
+                continue;
+            }
+
+            string fileName = Path.GetFileName(file);
+            DateTime fileTime = GetFileTimestampOrNow(file);
+            string? targetFolder = ResolveTargetFolder(fileName, fileTime);
+            if (targetFolder is not null)
+            {
+                planned.Add(new PreviewMove(file, targetFolder));
+            }
+        }
+
+        return planned;
+    }
+
+    /// <summary>
+    /// Immediately sweeps all top-level files currently in Downloads under a single shared BatchId.
     /// </summary>
     public async Task<int> OrganizeNowAsync(CancellationToken cancellationToken = default)
     {
@@ -501,10 +602,11 @@ public sealed class OrganizerService : IDisposable
             return 0;
         }
 
+        string batchId = $"B{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid().ToString("N")[..4]}";
         var tasks = new List<Task<bool>>(files.Length);
         foreach (string file in files)
         {
-            tasks.Add(ProcessFileWithRetryAsync(file, verifySizeStability: false, linkedCts.Token));
+            tasks.Add(ProcessFileWithRetryAsync(file, verifySizeStability: false, batchId, linkedCts.Token));
         }
 
         bool[] results = await Task.WhenAll(tasks).ConfigureAwait(false);
@@ -521,83 +623,178 @@ public sealed class OrganizerService : IDisposable
     }
 
     /// <summary>
-    /// Moves installers older than the specified age in Downloads\Installers to the Windows Recycle Bin.
+    /// Sweeps all folders configured under "purge_days" in rules.json and sends expired files to the Recycle Bin.
     /// </summary>
-    public int PurgeOldInstallers(int olderThanDays, out string message)
+    public int PurgeOldFiles(out string message)
     {
         ThrowIfDisposed();
 
-        string installersDir = Path.Combine(DownloadsPath, "Installers");
-        if (!IsPathStrictlyInsideDownloads(installersDir) || !Directory.Exists(installersDir))
+        List<KeyValuePair<string, int>> purgeTargets;
+        lock (_rulesLock)
         {
-            message = "No Installers folder found in Downloads.";
+            purgeTargets = _purgeDaysByFolder.ToList();
+        }
+
+        if (purgeTargets.Count == 0)
+        {
+            message = "No folders configured under \"purge_days\" in rules.json.";
             return 0;
         }
 
-        if (IsReparsePoint(installersDir))
-        {
-            message = "Skipped purge: Installers folder is a symlink/reparse point.";
-            Log("ERROR", message);
-            return 0;
-        }
+        int totalPurged = 0;
+        int foldersTouched = 0;
 
-        DateTime cutoff = DateTime.Now.AddDays(-olderThanDays);
-        int purged = 0;
-
-        string[] files;
-        try
+        foreach (var (relativeFolder, maxAgeDays) in purgeTargets)
         {
-            files = Directory.GetFiles(installersDir, "*", System.IO.SearchOption.TopDirectoryOnly);
-        }
-        catch (Exception ex)
-        {
-            message = $"Failed to scan Installers folder: {ex.Message}";
-            Log("ERROR", message);
-            return 0;
-        }
-
-        foreach (string file in files)
-        {
-            try
+            if (maxAgeDays <= 0 || !TryParseRelativeFolderSegments(relativeFolder, out string[] segments))
             {
-                if (!IsPathStrictlyInsideDownloads(file))
-                {
-                    continue;
-                }
-
-                FileAttributes attrs = File.GetAttributes(file);
-                if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System)) != 0)
-                {
-                    continue;
-                }
-
-                if (File.GetLastWriteTime(file) >= cutoff)
-                {
-                    continue;
-                }
-
-                FileSystem.DeleteFile(file, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
-                purged++;
-                Log("PURGE", $"Installers\\{Path.GetFileName(file)} -> Recycle Bin");
+                continue;
             }
-            catch (Exception ex)
+
+            if (!TryGetExistingSafeDirectory(segments, out string? rootDir) || rootDir is null)
             {
-                Log("ERROR", $"Failed to recycle old installer '{Path.GetFileName(file)}': {ex.Message}");
+                continue;
+            }
+
+            DateTime cutoff = DateTime.Now.AddDays(-maxAgeDays);
+            int folderPurged = PurgeDirectoryTreeSafe(rootDir, cutoff);
+            if (folderPurged > 0)
+            {
+                totalPurged += folderPurged;
+                foldersTouched++;
             }
         }
 
-        if (purged > 0)
+        if (totalPurged > 0)
         {
             HistoryChanged?.Invoke(this, EventArgs.Empty);
         }
 
-        message = purged switch
+        message = totalPurged switch
         {
-            0 => $"No installers older than {olderThanDays} days found.",
-            1 => "Sent 1 old installer to the Recycle Bin.",
-            _ => $"Sent {purged} old installers to the Recycle Bin."
+            0 => "No expired files found for configured purge_days folders.",
+            1 => "Sent 1 old file to the Recycle Bin.",
+            _ => foldersTouched > 1
+                ? $"Sent {totalPurged} old files across {foldersTouched} folders to the Recycle Bin."
+                : $"Sent {totalPurged} old files to the Recycle Bin."
         };
+        return totalPurged;
+    }
+
+    private int PurgeDirectoryTreeSafe(string rootDir, DateTime cutoff)
+    {
+        int purged = 0;
+        var pendingDirs = new Stack<string>();
+        pendingDirs.Push(rootDir);
+
+        while (pendingDirs.Count > 0)
+        {
+            string currentDir = pendingDirs.Pop();
+            if (!IsPathStrictlyInsideDownloads(currentDir) || IsReparsePoint(currentDir))
+            {
+                continue;
+            }
+
+            string[] files;
+            try
+            {
+                files = Directory.GetFiles(currentDir, "*", System.IO.SearchOption.TopDirectoryOnly);
+            }
+            catch (Exception ex)
+            {
+                Log("ERROR", $"Failed to scan '{currentDir}' during purge: {ex.Message}");
+                continue;
+            }
+
+            foreach (string file in files)
+            {
+                try
+                {
+                    if (!IsPathStrictlyInsideDownloads(file))
+                    {
+                        continue;
+                    }
+
+                    FileAttributes attrs = File.GetAttributes(file);
+                    if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System)) != 0)
+                    {
+                        continue;
+                    }
+
+                    if (File.GetLastWriteTime(file) >= cutoff)
+                    {
+                        continue;
+                    }
+
+                    FileSystem.DeleteFile(file, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
+                    purged++;
+                    string rel = Path.GetRelativePath(DownloadsPath, file);
+                    Log("PURGE", $"{rel} -> Recycle Bin");
+                }
+                catch (Exception ex)
+                {
+                    Log("ERROR", $"Failed to recycle '{Path.GetFileName(file)}': {ex.Message}");
+                }
+            }
+
+            try
+            {
+                foreach (string subDir in Directory.GetDirectories(currentDir, "*", System.IO.SearchOption.TopDirectoryOnly))
+                {
+                    if (IsPathStrictlyInsideDownloads(subDir) && !IsReparsePoint(subDir))
+                    {
+                        pendingDirs.Push(subDir);
+                    }
+                }
+            }
+            catch
+            {
+                // Skip inaccessible subdirectories.
+            }
+        }
+
         return purged;
+    }
+
+    /// <summary>
+    /// Formats today's receipt entries as a clean plain-text/Markdown summary for clipboard export.
+    /// </summary>
+    public string FormatTodayReceipt()
+    {
+        DateTime today = DateTime.Today;
+        List<MoveRecord> todayEntries;
+        lock (_historyLock)
+        {
+            todayEntries = _history
+                .Where(m => m.Timestamp.Date == today)
+                .ToList();
+        }
+
+        const string rule = "--------------------------------------------------";
+        var sb = new StringBuilder();
+        sb.AppendLine($"SMART DOWNLOADS // {today:yyyy-MM-dd}");
+        sb.AppendLine(rule);
+
+        if (todayEntries.Count == 0)
+        {
+            sb.AppendLine("— NO ENTRIES TODAY —");
+        }
+        else
+        {
+            int maxNameLen = Math.Min(36, todayEntries.Max(e => e.FileName.Length));
+            foreach (MoveRecord entry in todayEntries)
+            {
+                string displayName = entry.FileName.Length > 36
+                    ? entry.FileName[..33] + "..."
+                    : entry.FileName.PadRight(maxNameLen);
+
+                sb.AppendLine($"{entry.Timestamp:HH:mm}  {displayName}  ->  {entry.FolderName.ToUpperInvariant()}/");
+            }
+        }
+
+        sb.AppendLine(rule);
+        sb.Append($"TOTAL: {todayEntries.Count} {(todayEntries.Count == 1 ? "FILE" : "FILES")}");
+        return sb.ToString();
     }
 
     /// <summary>
@@ -639,19 +836,82 @@ public sealed class OrganizerService : IDisposable
     }
 
     /// <summary>
+    /// Undoes all moves belonging to the most recent "Organize Existing Files Now" sweep batch.
+    /// </summary>
+    public bool UndoLastSweep(out string message)
+    {
+        ThrowIfDisposed();
+
+        List<MoveRecord> batchMoves;
+        lock (_historyLock)
+        {
+            string? batchId = GetLastSweepBatchIdLocked();
+            if (batchId is null)
+            {
+                message = "No recent sweep batch to undo.";
+                return false;
+            }
+
+            batchMoves = new List<MoveRecord>();
+            for (int i = _history.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(_history[i].BatchId, batchId, StringComparison.Ordinal))
+                {
+                    batchMoves.Add(_history[i]);
+                }
+            }
+        }
+
+        int restored = 0;
+        int failed = 0;
+
+        foreach (MoveRecord record in batchMoves)
+        {
+            if (UndoMoveCore(record, suppressNotification: true, out _))
+            {
+                restored++;
+            }
+            else
+            {
+                failed++;
+            }
+        }
+
+        HistoryChanged?.Invoke(this, EventArgs.Empty);
+
+        if (restored == 0)
+        {
+            message = "Could not restore any files from the last sweep (files may have been moved or deleted).";
+            return false;
+        }
+
+        message = failed > 0
+            ? $"Undid last sweep: restored {restored} {(restored == 1 ? "file" : "files")} ({failed} skipped)."
+            : $"Undid last sweep: restored {restored} {(restored == 1 ? "file" : "files")}.";
+        return true;
+    }
+
+    /// <summary>
     /// Undoes a specific move record from history, validating paths stay strictly inside Downloads.
     /// </summary>
     public bool UndoMove(MoveRecord targetMove, out string message)
     {
         ThrowIfDisposed();
+        return UndoMoveCore(targetMove, suppressNotification: false, out message);
+    }
 
+    private bool UndoMoveCore(MoveRecord targetMove, bool suppressNotification, out string message)
+    {
         if (!IsPathStrictlyInsideDownloads(targetMove.DestinationPath) ||
             !IsPathStrictlyInsideDownloads(targetMove.SourcePath))
         {
             RemoveHistoryEntry(targetMove);
             message = "Blocked undo: recorded path lies outside Downloads.";
             Log("ERROR", message);
-            HistoryChanged?.Invoke(this, EventArgs.Empty);
+            if (!suppressNotification)
+            {
+                HistoryChanged?.Invoke(this, EventArgs.Empty);
+            }
             return false;
         }
 
@@ -660,13 +920,16 @@ public sealed class OrganizerService : IDisposable
             RemoveHistoryEntry(targetMove);
             message = $"Cannot undo: '{targetMove.FileName}' was no longer found in {targetMove.FolderName}/.";
             Log("ERROR", message);
-            HistoryChanged?.Invoke(this, EventArgs.Empty);
+            if (!suppressNotification)
+            {
+                HistoryChanged?.Invoke(this, EventArgs.Empty);
+            }
             return false;
         }
 
-        if (IsReparsePoint(targetMove.DestinationPath))
+        if (IsReparsePoint(targetMove.DestinationPath) || HasReparsePointAncestorInsideDownloads(targetMove.DestinationPath))
         {
-            message = $"Blocked undo: '{targetMove.FileName}' is a symlink/reparse point.";
+            message = $"Blocked undo: '{targetMove.FileName}' or its folder is a symlink/reparse point.";
             Log("ERROR", message);
             return false;
         }
@@ -695,9 +958,13 @@ public sealed class OrganizerService : IDisposable
             RemoveHistoryEntry(targetMove);
 
             string restoredName = Path.GetFileName(restoredPath);
+            string logRelFolder = targetMove.FolderName.Replace('/', '\\');
             message = $"Restored '{restoredName}' from {targetMove.FolderName}/.";
-            Log("UNDO", $"{targetMove.FolderName}\\{targetMove.FileName} -> {restoredName}");
-            HistoryChanged?.Invoke(this, EventArgs.Empty);
+            Log("UNDO", $"{logRelFolder}\\{targetMove.FileName} -> {restoredName}");
+            if (!suppressNotification)
+            {
+                HistoryChanged?.Invoke(this, EventArgs.Empty);
+            }
             return true;
         }
         catch (Exception ex)
@@ -706,6 +973,27 @@ public sealed class OrganizerService : IDisposable
             Log("ERROR", message);
             return false;
         }
+    }
+
+    private string? GetLastSweepBatchId()
+    {
+        lock (_historyLock)
+        {
+            return GetLastSweepBatchIdLocked();
+        }
+    }
+
+    private string? GetLastSweepBatchIdLocked()
+    {
+        for (int i = _history.Count - 1; i >= 0; i--)
+        {
+            if (!string.IsNullOrEmpty(_history[i].BatchId))
+            {
+                return _history[i].BatchId;
+            }
+        }
+
+        return null;
     }
 
     private void RemoveHistoryEntry(MoveRecord record)
@@ -732,9 +1020,14 @@ public sealed class OrganizerService : IDisposable
 
         var defaults = new Dictionary<string, object>
         {
+            ["ignore"] = new[] { "*_KEEP.*", "*.iso" },
             ["patterns"] = new Dictionary<string, string>
             {
-                ["Screenshot*"] = "Screenshots"
+                ["Screenshot*"] = "Screenshots/{YYYY-MM}"
+            },
+            ["purge_days"] = new Dictionary<string, int>
+            {
+                ["Installers"] = 30
             },
             ["Installers"] = new[] { ".exe", ".msi", ".msix" },
             ["Archives"] = new[] { ".zip", ".rar", ".7z", ".tar", ".gz" },
@@ -771,12 +1064,32 @@ public sealed class OrganizerService : IDisposable
                 throw new JsonException("Root element must be a JSON object.");
             }
 
+            var ignorePatterns = new List<string>();
+            var patterns = new List<(string Pattern, string FolderTemplate)>();
             var extensionMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var patterns = new List<(string Pattern, string Folder)>();
+            var purgeDays = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            bool hasExplicitPurgeSection = false;
             int categoryCount = 0;
 
             foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
             {
+                if (string.Equals(prop.Name, "ignore", StringComparison.OrdinalIgnoreCase) &&
+                    prop.Value.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement item in prop.Value.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            string pattern = (item.GetString() ?? string.Empty).Trim();
+                            if (!string.IsNullOrEmpty(pattern))
+                            {
+                                ignorePatterns.Add(pattern);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 if (string.Equals(prop.Name, "patterns", StringComparison.OrdinalIgnoreCase) &&
                     prop.Value.ValueKind == JsonValueKind.Object)
                 {
@@ -785,16 +1098,16 @@ public sealed class OrganizerService : IDisposable
                         if (patProp.Value.ValueKind == JsonValueKind.String)
                         {
                             string pattern = patProp.Name.Trim();
-                            string folder = SanitizeFolderName(patProp.Value.GetString() ?? string.Empty);
-                            if (!string.IsNullOrEmpty(pattern) && !string.IsNullOrEmpty(folder))
+                            string folderTemplate = SanitizeFolderTemplate(patProp.Value.GetString() ?? string.Empty);
+                            if (!string.IsNullOrEmpty(pattern) && !string.IsNullOrEmpty(folderTemplate))
                             {
-                                patterns.Add((pattern, folder));
+                                patterns.Add((pattern, folderTemplate));
                             }
                         }
                         else if (patProp.Value.ValueKind == JsonValueKind.Array)
                         {
-                            string folder = SanitizeFolderName(patProp.Name);
-                            if (string.IsNullOrEmpty(folder))
+                            string folderTemplate = SanitizeFolderTemplate(patProp.Name);
+                            if (string.IsNullOrEmpty(folderTemplate))
                             {
                                 continue;
                             }
@@ -806,13 +1119,32 @@ public sealed class OrganizerService : IDisposable
                                     string pattern = (item.GetString() ?? string.Empty).Trim();
                                     if (!string.IsNullOrEmpty(pattern))
                                     {
-                                        patterns.Add((pattern, folder));
+                                        patterns.Add((pattern, folderTemplate));
                                     }
                                 }
                             }
                         }
                     }
+                    continue;
+                }
 
+                if (string.Equals(prop.Name, "purge_days", StringComparison.OrdinalIgnoreCase) &&
+                    prop.Value.ValueKind == JsonValueKind.Object)
+                {
+                    hasExplicitPurgeSection = true;
+                    foreach (JsonProperty purgeProp in prop.Value.EnumerateObject())
+                    {
+                        if (purgeProp.Value.ValueKind == JsonValueKind.Number &&
+                            purgeProp.Value.TryGetInt32(out int days) &&
+                            days > 0)
+                        {
+                            string folder = SanitizeRelativeFolderPath(purgeProp.Name);
+                            if (!string.IsNullOrEmpty(folder))
+                            {
+                                purgeDays[folder] = days;
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -821,7 +1153,7 @@ public sealed class OrganizerService : IDisposable
                     continue;
                 }
 
-                string folderName = SanitizeFolderName(prop.Name);
+                string folderName = SanitizeFolderTemplate(prop.Name);
                 if (string.IsNullOrEmpty(folderName))
                 {
                     continue;
@@ -850,19 +1182,23 @@ public sealed class OrganizerService : IDisposable
                 }
             }
 
+            if (!hasExplicitPurgeSection)
+            {
+                purgeDays["Installers"] = 30;
+            }
+
             bool errorStateChanged;
             lock (_rulesLock)
             {
-                _extensionToFolder = extensionMap;
+                _ignorePatterns = ignorePatterns;
                 _patternRules = patterns;
+                _extensionToFolder = extensionMap;
+                _purgeDaysByFolder = purgeDays;
                 errorStateChanged = _lastRulesError is not null;
                 _lastRulesError = null;
             }
 
-            statusMessage = patterns.Count > 0
-                ? $"Loaded {extensionMap.Count} extension + {patterns.Count} pattern rules across {categoryCount} categories."
-                : $"Loaded {extensionMap.Count} extension rules across {categoryCount} categories.";
-
+            statusMessage = $"Loaded {extensionMap.Count} extension, {patterns.Count} pattern, {ignorePatterns.Count} ignore rules ({categoryCount} categories).";
             Log("INFO", statusMessage);
             if (errorStateChanged)
             {
@@ -916,6 +1252,22 @@ public sealed class OrganizerService : IDisposable
                 if (body.StartsWith("MOVE  ", StringComparison.Ordinal))
                 {
                     string payload = body.Slice(6).ToString();
+                    string? batchId = null;
+
+                    if (payload.StartsWith("[batch:", StringComparison.Ordinal))
+                    {
+                        int endBracket = payload.IndexOf("] ", StringComparison.Ordinal);
+                        if (endBracket > 7)
+                        {
+                            batchId = payload.Substring(7, endBracket - 7).Trim();
+                            if (string.IsNullOrEmpty(batchId))
+                            {
+                                batchId = null;
+                            }
+                            payload = payload[(endBracket + 2)..];
+                        }
+                    }
+
                     int arrowIdx = payload.IndexOf(" -> ", StringComparison.Ordinal);
                     if (arrowIdx <= 0)
                     {
@@ -924,24 +1276,25 @@ public sealed class OrganizerService : IDisposable
 
                     string srcName = payload[..arrowIdx];
                     string dstRel = payload[(arrowIdx + 4)..];
-                    int slashIdx = dstRel.IndexOf('\\');
-                    if (slashIdx <= 0 || slashIdx >= dstRel.Length - 1)
+                    int lastSlashIdx = dstRel.LastIndexOfAny(new[] { '\\', '/' });
+                    if (lastSlashIdx <= 0 || lastSlashIdx >= dstRel.Length - 1)
                     {
                         continue;
                     }
 
-                    string folder = SanitizeFolderName(dstRel[..slashIdx]);
-                    string dstName = dstRel[(slashIdx + 1)..];
+                    string folder = SanitizeRelativeFolderPath(dstRel[..lastSlashIdx]);
+                    string dstName = dstRel[(lastSlashIdx + 1)..];
 
                     if (string.IsNullOrEmpty(folder) ||
                         !IsSafeSingleFileName(srcName) ||
-                        !IsSafeSingleFileName(dstName))
+                        !IsSafeSingleFileName(dstName) ||
+                        !TryParseRelativeFolderSegments(folder, out string[] folderSegments))
                     {
                         continue;
                     }
 
                     string sourcePath = Path.Combine(DownloadsPath, srcName);
-                    string destinationPath = Path.Combine(DownloadsPath, folder, dstName);
+                    string destinationPath = Path.Combine(CombineSegments(DownloadsPath, folderSegments), dstName);
 
                     // Validate untrusted log entries strictly resolve inside Downloads.
                     if (!IsPathStrictlyInsideDownloads(sourcePath) ||
@@ -950,7 +1303,7 @@ public sealed class OrganizerService : IDisposable
                         continue;
                     }
 
-                    restored.Add(new MoveRecord(sourcePath, destinationPath, timestamp, folder));
+                    restored.Add(new MoveRecord(sourcePath, destinationPath, timestamp, folder, batchId));
                 }
                 else if (body.StartsWith("UNDO  ", StringComparison.Ordinal))
                 {
@@ -962,14 +1315,14 @@ public sealed class OrganizerService : IDisposable
                     }
 
                     string dstRel = payload[..arrowIdx];
-                    int slashIdx = dstRel.IndexOf('\\');
-                    if (slashIdx <= 0 || slashIdx >= dstRel.Length - 1)
+                    int lastSlashIdx = dstRel.LastIndexOfAny(new[] { '\\', '/' });
+                    if (lastSlashIdx <= 0 || lastSlashIdx >= dstRel.Length - 1)
                     {
                         continue;
                     }
 
-                    string folder = SanitizeFolderName(dstRel[..slashIdx]);
-                    string dstName = dstRel[(slashIdx + 1)..];
+                    string folder = SanitizeRelativeFolderPath(dstRel[..lastSlashIdx]);
+                    string dstName = dstRel[(lastSlashIdx + 1)..];
                     if (string.IsNullOrEmpty(folder) || !IsSafeSingleFileName(dstName))
                     {
                         continue;
@@ -1011,7 +1364,9 @@ public sealed class OrganizerService : IDisposable
             return false;
         }
 
-        if (name.Contains(Path.DirectorySeparatorChar) || name.Contains(Path.AltDirectorySeparatorChar))
+        if (name.Contains(Path.DirectorySeparatorChar) ||
+            name.Contains(Path.AltDirectorySeparatorChar) ||
+            name.Contains(':'))
         {
             return false;
         }
@@ -1019,10 +1374,167 @@ public sealed class OrganizerService : IDisposable
         return name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
     }
 
-    private static string SanitizeFolderName(string rawName)
+    /// <summary>
+    /// Validates a folder template that may contain multi-segment relative paths and dynamic date tokens
+    /// ({YYYY}, {YYYY-MM}, {YYYY-MM-DD}). Rejects rooted paths, traversal, colons, or invalid segments.
+    /// </summary>
+    private static string SanitizeFolderTemplate(string rawTemplate)
     {
-        string trimmed = rawName.Trim();
-        return IsSafeSingleFileName(trimmed) ? trimmed : string.Empty;
+        string trimmed = rawTemplate.Trim();
+        if (string.IsNullOrEmpty(trimmed) ||
+            trimmed.StartsWith('/') ||
+            trimmed.StartsWith('\\') ||
+            trimmed.Contains(':') ||
+            Path.IsPathRooted(trimmed))
+        {
+            return string.Empty;
+        }
+
+        string[] rawSegments = trimmed.Split(new[] { '/', '\\' }, StringSplitOptions.None);
+        var cleanSegments = new string[rawSegments.Length];
+
+        for (int i = 0; i < rawSegments.Length; i++)
+        {
+            string seg = rawSegments[i].Trim();
+            string probe = ReplaceDateTokens(seg, new DateTime(2026, 1, 2));
+            if (string.IsNullOrEmpty(seg) ||
+                probe.Contains('{') ||
+                probe.Contains('}') ||
+                !IsSafeSingleFileName(probe))
+            {
+                return string.Empty;
+            }
+
+            cleanSegments[i] = seg;
+        }
+
+        return string.Join('/', cleanSegments);
+    }
+
+    private static string SanitizeRelativeFolderPath(string rawFolder)
+    {
+        return TryParseRelativeFolderSegments(rawFolder, out string[] segments)
+            ? string.Join('/', segments)
+            : string.Empty;
+    }
+
+    private static bool TryParseRelativeFolderSegments(string rawFolder, out string[] segments)
+    {
+        segments = Array.Empty<string>();
+        string trimmed = rawFolder.Trim();
+        if (string.IsNullOrEmpty(trimmed) ||
+            trimmed.StartsWith('/') ||
+            trimmed.StartsWith('\\') ||
+            trimmed.Contains(':') ||
+            Path.IsPathRooted(trimmed))
+        {
+            return false;
+        }
+
+        string[] parts = trimmed.Split(new[] { '/', '\\' }, StringSplitOptions.None);
+        var clean = new string[parts.Length];
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string seg = parts[i].Trim();
+            if (!IsSafeSingleFileName(seg))
+            {
+                return false;
+            }
+            clean[i] = seg;
+        }
+
+        segments = clean;
+        return segments.Length > 0;
+    }
+
+    private static string ReplaceDateTokens(string input, DateTime timestamp)
+    {
+        return input
+            .Replace("{YYYY-MM-DD}", timestamp.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), StringComparison.Ordinal)
+            .Replace("{YYYY-MM}", timestamp.ToString("yyyy-MM", CultureInfo.InvariantCulture), StringComparison.Ordinal)
+            .Replace("{YYYY}", timestamp.ToString("yyyy", CultureInfo.InvariantCulture), StringComparison.Ordinal);
+    }
+
+    private static string CombineSegments(string root, string[] segments)
+    {
+        string current = root;
+        for (int i = 0; i < segments.Length; i++)
+        {
+            current = Path.Combine(current, segments[i]);
+        }
+        return current;
+    }
+
+    private bool TryEnsureSafeTargetDirectory(string[] segments, out string? destinationDir, out string? failureReason)
+    {
+        destinationDir = null;
+        failureReason = null;
+
+        string currentDir = DownloadsPath;
+        foreach (string segment in segments)
+        {
+            currentDir = Path.Combine(currentDir, segment);
+            if (!IsPathStrictlyInsideDownloads(currentDir))
+            {
+                failureReason = $"target directory '{currentDir}' resolved outside Downloads";
+                return false;
+            }
+
+            if (Directory.Exists(currentDir))
+            {
+                if (IsReparsePoint(currentDir))
+                {
+                    failureReason = $"intermediate or target folder '{segment}' is a symlink/reparse point";
+                    return false;
+                }
+            }
+            else
+            {
+                Directory.CreateDirectory(currentDir);
+                if (IsReparsePoint(currentDir))
+                {
+                    failureReason = $"created folder '{segment}' is a symlink/reparse point";
+                    return false;
+                }
+            }
+        }
+
+        destinationDir = currentDir;
+        return true;
+    }
+
+    private bool TryGetExistingSafeDirectory(string[] segments, out string? targetDir)
+    {
+        targetDir = null;
+        string currentDir = DownloadsPath;
+        foreach (string segment in segments)
+        {
+            currentDir = Path.Combine(currentDir, segment);
+            if (!IsPathStrictlyInsideDownloads(currentDir) ||
+                !Directory.Exists(currentDir) ||
+                IsReparsePoint(currentDir))
+            {
+                return false;
+            }
+        }
+
+        targetDir = currentDir;
+        return true;
+    }
+
+    private bool HasReparsePointAncestorInsideDownloads(string filePath)
+    {
+        string? current = Path.GetDirectoryName(filePath);
+        while (!string.IsNullOrEmpty(current) && IsPathStrictlyInsideDownloads(current))
+        {
+            if (IsReparsePoint(current))
+            {
+                return true;
+            }
+            current = Path.GetDirectoryName(current);
+        }
+
+        return false;
     }
 
     private static bool IsReparsePoint(string path)
@@ -1036,6 +1548,23 @@ public sealed class OrganizerService : IDisposable
         {
             return false;
         }
+    }
+
+    private static DateTime GetFileTimestampOrNow(string filePath)
+    {
+        try
+        {
+            if (File.Exists(filePath))
+            {
+                return File.GetLastWriteTime(filePath);
+            }
+        }
+        catch
+        {
+            // Fall back to current local time.
+        }
+
+        return DateTime.Now;
     }
 
     private static bool IsIgnoredSystemOrTempFile(string filePath)
@@ -1128,7 +1657,7 @@ public sealed class OrganizerService : IDisposable
         {
             try
             {
-                await ProcessFileWithRetryAsync(fullPath, verifySizeStability: true, _cts.Token).ConfigureAwait(false);
+                await ProcessFileWithRetryAsync(fullPath, verifySizeStability: true, batchId: null, _cts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -1141,7 +1670,7 @@ public sealed class OrganizerService : IDisposable
         });
     }
 
-    private async Task<bool> ProcessFileWithRetryAsync(string filePath, bool verifySizeStability, CancellationToken ct)
+    private async Task<bool> ProcessFileWithRetryAsync(string filePath, bool verifySizeStability, string? batchId, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(filePath) || Directory.Exists(filePath))
         {
@@ -1165,7 +1694,8 @@ public sealed class OrganizerService : IDisposable
         }
 
         string fileName = Path.GetFileName(filePath);
-        string? targetFolder = ResolveTargetFolder(fileName);
+        DateTime fileTime = GetFileTimestampOrNow(filePath);
+        string? targetFolder = ResolveTargetFolder(fileName, fileTime);
         if (targetFolder is null)
         {
             return false;
@@ -1202,27 +1732,21 @@ public sealed class OrganizerService : IDisposable
                                 return false;
                             }
 
-                            string destinationDir = Path.Combine(DownloadsPath, targetFolder);
-                            if (!IsPathStrictlyInsideDownloads(destinationDir))
-                            {
-                                Log("ERROR", $"Blocked move: target folder '{targetFolder}' resolved outside Downloads.");
-                                return false;
-                            }
-
-                            if (Directory.Exists(destinationDir) && IsReparsePoint(destinationDir))
-                            {
-                                Log("ERROR", $"Blocked move into '{targetFolder}': target subfolder is a symlink/reparse point.");
-                                return false;
-                            }
-
-                            Directory.CreateDirectory(destinationDir);
-                            if (IsReparsePoint(destinationDir))
-                            {
-                                Log("ERROR", $"Blocked move into '{targetFolder}': target subfolder is a symlink/reparse point.");
-                                return false;
-                            }
-
                             string currentName = Path.GetFileName(filePath);
+                            DateTime currentTime = GetFileTimestampOrNow(filePath);
+                            string? resolvedFolder = ResolveTargetFolder(currentName, currentTime);
+                            if (resolvedFolder is null || !TryParseRelativeFolderSegments(resolvedFolder, out string[] folderSegments))
+                            {
+                                return false;
+                            }
+
+                            if (!TryEnsureSafeTargetDirectory(folderSegments, out string? destinationDir, out string? failureReason) ||
+                                destinationDir is null)
+                            {
+                                Log("ERROR", $"Blocked move into '{resolvedFolder}': {failureReason}.");
+                                return false;
+                            }
+
                             string destinationPath = GetUniqueDestinationPath(destinationDir, currentName);
                             if (!IsPathStrictlyInsideDownloads(destinationPath))
                             {
@@ -1231,11 +1755,13 @@ public sealed class OrganizerService : IDisposable
                             }
 
                             File.Move(filePath, destinationPath);
-                            record = new MoveRecord(filePath, destinationPath, DateTime.Now, targetFolder);
+                            record = new MoveRecord(filePath, destinationPath, DateTime.Now, resolvedFolder, batchId);
                         }
 
                         RecordMove(record);
-                        Log("MOVE", $"{Path.GetFileName(record.SourcePath)} -> {record.FolderName}\\{record.FileName}");
+                        string logRelFolder = record.FolderName.Replace('/', '\\');
+                        string batchPrefix = string.IsNullOrEmpty(record.BatchId) ? string.Empty : $"[batch:{record.BatchId}] ";
+                        Log("MOVE", $"{batchPrefix}{Path.GetFileName(record.SourcePath)} -> {logRelFolder}\\{record.FileName}");
                         return true;
                     }
                     catch (IOException)
@@ -1316,31 +1842,59 @@ public sealed class OrganizerService : IDisposable
     }
 
     /// <summary>
-    /// Evaluates filename glob pattern rules first, then falls back to extension rules.
+    /// Evaluates rules in strict priority order: "ignore" > "patterns" > extension rules,
+    /// then expands dynamic date tokens ({YYYY}, {YYYY-MM}, {YYYY-MM-DD}) and sanitizes all segments.
     /// </summary>
-    private string? ResolveTargetFolder(string fileName)
+    public string? ResolveTargetFolder(string fileName, DateTime? referenceTime = null)
     {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return null;
+        }
+
         string extension = Path.GetExtension(fileName);
+        string? matchedTemplate = null;
 
         lock (_rulesLock)
         {
-            for (int i = 0; i < _patternRules.Count; i++)
+            // 1. Evaluate ignore patterns first — matched files are never moved.
+            for (int i = 0; i < _ignorePatterns.Count; i++)
             {
-                var (pattern, folder) = _patternRules[i];
-                if (FileSystemName.MatchesSimpleExpression(pattern, fileName, ignoreCase: true))
+                if (FileSystemName.MatchesSimpleExpression(_ignorePatterns[i], fileName, ignoreCase: true))
                 {
-                    return folder;
+                    return null;
                 }
             }
 
-            if (!string.IsNullOrEmpty(extension) &&
-                _extensionToFolder.TryGetValue(extension, out string? extFolder))
+            // 2. Evaluate filename glob patterns second.
+            for (int i = 0; i < _patternRules.Count; i++)
             {
-                return extFolder;
+                var (pattern, folderTemplate) = _patternRules[i];
+                if (FileSystemName.MatchesSimpleExpression(pattern, fileName, ignoreCase: true))
+                {
+                    matchedTemplate = folderTemplate;
+                    break;
+                }
             }
 
+            // 3. Fall back to extension rules.
+            if (matchedTemplate is null &&
+                !string.IsNullOrEmpty(extension) &&
+                _extensionToFolder.TryGetValue(extension, out string? extTemplate))
+            {
+                matchedTemplate = extTemplate;
+            }
+        }
+
+        if (matchedTemplate is null)
+        {
             return null;
         }
+
+        DateTime timestamp = referenceTime ?? DateTime.Now;
+        string expanded = ReplaceDateTokens(matchedTemplate, timestamp);
+        string sanitized = SanitizeRelativeFolderPath(expanded);
+        return string.IsNullOrEmpty(sanitized) ? null : sanitized;
     }
 
     private static bool IsFileUnlocked(string filePath)

@@ -5,6 +5,8 @@ namespace SmartDownloads;
 
 /// <summary>
 /// Compact borderless Editorial E-Ink receipt ledger popup positioned above the Windows system tray.
+/// Supports keyboard navigation, instant type-to-filter, dry-run sweep confirmation,
+/// receipt export, date dividers, and dynamic multi-monitor DPI rescaling.
 /// </summary>
 public sealed class DashboardForm : Form
 {
@@ -13,6 +15,9 @@ public sealed class DashboardForm : Form
     private const int HeaderHeight = 56;
     private const int ErrorBannerHeight = 24;
     private const int ActionBarHeight = 50;
+    private const int ConfirmStripHeight = 36;
+    private const int StatusStripHeight = 24;
+    private const int FilterBarHeight = 28;
     private const int FooterHeight = 36;
 
     private readonly OrganizerService _organizer;
@@ -25,6 +30,7 @@ public sealed class DashboardForm : Form
     private readonly Font _subtitleFont;
     private readonly Font _stampFont;
     private readonly Font _buttonFont;
+    private readonly Font _smallButtonFont;
     private readonly Font _ledgerFont;
     private readonly Font _ledgerStrikeFont;
     private readonly Font _dividerFont;
@@ -32,18 +38,33 @@ public sealed class DashboardForm : Form
 
     private readonly EditorialButton _organizeButton;
     private readonly EditorialButton _pauseButton;
+    private readonly EditorialButton _confirmSweepButton;
+    private readonly EditorialButton _cancelSweepButton;
+    private readonly TextBox _filterBox;
     private readonly ReceiptLedgerControl _ledgerControl;
     private readonly EditorialLinkButton _undoLink;
     private readonly EditorialLinkButton _editRulesLink;
     private readonly EditorialLinkButton _openFolderLink;
+    private readonly EditorialLinkButton _exportLink;
     private readonly ContextMenuStrip _rowContextMenu;
     private readonly ToolStripMenuItem _rowRevealItem;
     private readonly ToolStripMenuItem _rowUndoItem;
+    private readonly ToolStripMenuItem _rowUndoSweepItem;
     private readonly ToolStripMenuItem _rowCopyPathItem;
     private readonly ToolTip _bannerToolTip = new();
+    private readonly System.Windows.Forms.Timer _statusFlashTimer;
+    private readonly System.Windows.Forms.Timer _stampFlashTimer;
 
     private MoveRecord? _contextMenuEntry;
     private Rectangle _errorBannerRect = Rectangle.Empty;
+    private Rectangle _confirmStripRect = Rectangle.Empty;
+    private Rectangle _statusStripRect = Rectangle.Empty;
+    private Rectangle _filterBarRect = Rectangle.Empty;
+
+    private string? _pendingSweepSummary;
+    private string? _transientStatusText;
+    private string? _transientStampText;
+    private bool _filterVisible;
     private bool _isOrganizing;
     private bool _suppressDeactivateHide;
     private int _lastScaledDpi;
@@ -67,10 +88,11 @@ public sealed class DashboardForm : Form
         _subtitleFont = Theme.CreateMonoFont(7.5f);
         _stampFont = Theme.CreateMonoFont(8.5f, FontStyle.Bold);
         _buttonFont = Theme.CreateMonoFont(8.5f, FontStyle.Bold);
+        _smallButtonFont = Theme.CreateMonoFont(7.5f, FontStyle.Bold);
         _ledgerFont = Theme.CreateMonoFont(8.5f);
         _ledgerStrikeFont = Theme.CreateMonoFont(8.5f, FontStyle.Strikeout);
         _dividerFont = Theme.CreateMonoFont(7.25f);
-        _footerFont = Theme.CreateMonoFont(7.25f);
+        _footerFont = Theme.CreateMonoFont(7.0f);
 
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
@@ -92,6 +114,23 @@ public sealed class DashboardForm : Form
         _lastScaledDpi = DeviceDpi;
         ClientSize = new Size(LogicalToDeviceUnits(LogicalWidth), LogicalToDeviceUnits(LogicalHeight));
 
+        _statusFlashTimer = new System.Windows.Forms.Timer { Interval = 2500 };
+        _statusFlashTimer.Tick += (_, _) =>
+        {
+            _statusFlashTimer.Stop();
+            _transientStatusText = null;
+            LayoutChildControls();
+            Invalidate();
+        };
+
+        _stampFlashTimer = new System.Windows.Forms.Timer { Interval = 1800 };
+        _stampFlashTimer.Tick += (_, _) =>
+        {
+            _stampFlashTimer.Stop();
+            _transientStampText = null;
+            Invalidate();
+        };
+
         _organizeButton = new EditorialButton
         {
             Text = "ORGANIZE NOW",
@@ -105,6 +144,31 @@ public sealed class DashboardForm : Form
             Font = _buttonFont
         };
         _pauseButton.Click += (_, _) => _organizer.TogglePause();
+
+        _confirmSweepButton = new EditorialButton
+        {
+            Text = "CONFIRM",
+            Font = _smallButtonFont,
+            Visible = false
+        };
+        _confirmSweepButton.Click += OnConfirmSweepClicked;
+
+        _cancelSweepButton = new EditorialButton
+        {
+            Text = "CANCEL",
+            Font = _smallButtonFont,
+            Visible = false
+        };
+        _cancelSweepButton.Click += (_, _) => DismissPendingSweep();
+
+        _filterBox = new TextBox
+        {
+            BorderStyle = BorderStyle.None,
+            BackColor = Theme.PaperBackground,
+            ForeColor = Theme.PrimaryInk,
+            Font = _ledgerFont,
+            Visible = false
+        };
 
         _rowContextMenu = new ContextMenuStrip
         {
@@ -122,11 +186,13 @@ public sealed class DashboardForm : Form
 
         _rowRevealItem = CreateRowMenuItem("Reveal in Explorer", OnRowRevealClicked);
         _rowUndoItem = CreateRowMenuItem("Undo This Move", OnRowUndoClicked);
+        _rowUndoSweepItem = CreateRowMenuItem("Undo Last Sweep", OnUndoSweepClicked);
         _rowCopyPathItem = CreateRowMenuItem("Copy Path", OnRowCopyPathClicked);
         _rowContextMenu.Items.AddRange(new ToolStripItem[]
         {
             _rowRevealItem,
             _rowUndoItem,
+            _rowUndoSweepItem,
             _rowCopyPathItem
         });
 
@@ -137,6 +203,7 @@ public sealed class DashboardForm : Form
             _revealEntryAction(entry);
         };
         _ledgerControl.EntryRightClicked += OnLedgerEntryRightClicked;
+        _filterBox.TextChanged += (_, _) => _ledgerControl.SetFilter(_filterBox.Text);
 
         _undoLink = new EditorialLinkButton
         {
@@ -168,12 +235,23 @@ public sealed class DashboardForm : Form
             _openDownloadsAction();
         };
 
+        _exportLink = new EditorialLinkButton
+        {
+            Text = "EXPORT",
+            Font = _footerFont
+        };
+        _exportLink.Click += (_, _) => ExportTodayReceiptToClipboard();
+
         Controls.Add(_organizeButton);
         Controls.Add(_pauseButton);
+        Controls.Add(_confirmSweepButton);
+        Controls.Add(_cancelSweepButton);
+        Controls.Add(_filterBox);
         Controls.Add(_ledgerControl);
         Controls.Add(_undoLink);
         Controls.Add(_editRulesLink);
         Controls.Add(_openFolderLink);
+        Controls.Add(_exportLink);
 
         _organizer.HistoryChanged += OnOrganizerChanged;
         _organizer.StateChanged += OnOrganizerChanged;
@@ -218,6 +296,92 @@ public sealed class DashboardForm : Form
 
         Activate();
         BringToFront();
+        _ledgerControl.Focus();
+    }
+
+    public void ExportTodayReceiptToClipboard()
+    {
+        try
+        {
+            string receipt = _organizer.FormatTodayReceipt();
+            Clipboard.SetText(receipt);
+            FlashMastheadStamp("COPIED");
+        }
+        catch (Exception ex)
+        {
+            _organizer.Log("ERROR", $"Failed to copy receipt summary to clipboard: {ex.Message}");
+            _notifyAction?.Invoke("Could not copy receipt to clipboard.");
+        }
+    }
+
+    private void FlashMastheadStamp(string text)
+    {
+        _transientStampText = text;
+        _stampFlashTimer.Stop();
+        _stampFlashTimer.Start();
+        Invalidate();
+    }
+
+    private void ShowTransientStatus(string text)
+    {
+        _pendingSweepSummary = null;
+        _confirmSweepButton.Visible = false;
+        _cancelSweepButton.Visible = false;
+        _transientStatusText = text;
+        _statusFlashTimer.Stop();
+        _statusFlashTimer.Start();
+        LayoutChildControls();
+        Invalidate();
+    }
+
+    private void DismissPendingSweep()
+    {
+        if (_pendingSweepSummary is null)
+        {
+            return;
+        }
+
+        _pendingSweepSummary = null;
+        _confirmSweepButton.Visible = false;
+        _cancelSweepButton.Visible = false;
+        LayoutChildControls();
+        Invalidate();
+    }
+
+    private void ShowFilterBar(char? initialChar = null)
+    {
+        if (!_filterVisible)
+        {
+            _filterVisible = true;
+            _filterBox.Visible = true;
+            LayoutChildControls();
+            Invalidate();
+        }
+
+        if (initialChar.HasValue)
+        {
+            _filterBox.Text += initialChar.Value;
+        }
+
+        _filterBox.Focus();
+        _filterBox.SelectionStart = _filterBox.TextLength;
+        _filterBox.SelectionLength = 0;
+    }
+
+    private void HideFilterBar()
+    {
+        if (!_filterVisible)
+        {
+            return;
+        }
+
+        _filterVisible = false;
+        _filterBox.Visible = false;
+        _filterBox.Text = string.Empty;
+        _ledgerControl.SetFilter(string.Empty);
+        LayoutChildControls();
+        _ledgerControl.Focus();
+        Invalidate();
     }
 
     private bool SyncDpiSizeIfNeeded()
@@ -269,20 +433,109 @@ public sealed class DashboardForm : Form
     {
         if (keyData == Keys.Escape)
         {
+            if (_pendingSweepSummary is not null)
+            {
+                DismissPendingSweep();
+                return true;
+            }
+
+            if (_filterVisible)
+            {
+                HideFilterBar();
+                return true;
+            }
+
             Hide();
+            return true;
+        }
+
+        if (keyData == (Keys.Control | Keys.F))
+        {
+            ShowFilterBar();
+            return true;
+        }
+
+        if (keyData == Keys.Up)
+        {
+            _ledgerControl.MoveSelection(-1);
+            return true;
+        }
+
+        if (keyData == Keys.Down)
+        {
+            _ledgerControl.MoveSelection(1);
+            return true;
+        }
+
+        if (keyData == Keys.Enter)
+        {
+            // Let focused buttons handle Enter naturally; otherwise open selected ledger row.
+            if (ActiveControl is not EditorialButton && ActiveControl is not EditorialLinkButton)
+            {
+                if (_ledgerControl.TryGetSelectedEntry(out MoveRecord? entry, out bool exists) &&
+                    entry is not null &&
+                    exists)
+                {
+                    Hide();
+                    _revealEntryAction(entry);
+                    return true;
+                }
+            }
+        }
+
+        if (keyData == (Keys.Control | Keys.C))
+        {
+            // Allow standard text copy if the user explicitly highlighted text inside the filter box.
+            if (!(_filterBox.Focused && _filterBox.SelectionLength > 0))
+            {
+                if (_ledgerControl.TryGetSelectedEntry(out MoveRecord? entry, out _) && entry is not null)
+                {
+                    CopyPathToClipboard(entry.DestinationPath);
+                    return true;
+                }
+            }
+        }
+
+        if (keyData == (Keys.Control | Keys.Shift | Keys.Z))
+        {
+            if (_organizer.CanUndoLastSweep)
+            {
+                OnUndoSweepClicked(this, EventArgs.Empty);
+            }
             return true;
         }
 
         if (keyData == (Keys.Control | Keys.Z))
         {
-            if (_organizer.CanUndo)
+            if (!_filterBox.Focused || string.IsNullOrEmpty(_filterBox.Text))
             {
-                OnUndoClicked(this, EventArgs.Empty);
+                if (_organizer.CanUndo)
+                {
+                    OnUndoClicked(this, EventArgs.Empty);
+                }
+                return true;
             }
-            return true;
         }
 
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void OnKeyPress(KeyPressEventArgs e)
+    {
+        base.OnKeyPress(e);
+
+        if (_filterBox.Focused)
+        {
+            return;
+        }
+
+        // Instant type-to-filter on printable characters (excluding Space so focused buttons still activate via Space).
+        if (!char.IsControl(e.KeyChar) &&
+            !(e.KeyChar == ' ' && (ActiveControl is EditorialButton || ActiveControl is EditorialLinkButton)))
+        {
+            ShowFilterBar(e.KeyChar);
+            e.Handled = true;
+        }
     }
 
     protected override void OnDeactivate(EventArgs e)
@@ -292,6 +545,19 @@ public sealed class DashboardForm : Form
         {
             LastDeactivatedUtc = DateTime.UtcNow;
             Hide();
+        }
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (!Visible)
+        {
+            DismissPendingSweep();
+            if (_filterVisible)
+            {
+                HideFilterBar();
+            }
         }
     }
 
@@ -335,40 +601,99 @@ public sealed class DashboardForm : Form
         int headerH = LogicalToDeviceUnits(HeaderHeight);
         int bannerH = HasRulesError ? LogicalToDeviceUnits(ErrorBannerHeight) : 0;
         int actionH = LogicalToDeviceUnits(ActionBarHeight);
+        int confirmH = _pendingSweepSummary is not null ? LogicalToDeviceUnits(ConfirmStripHeight) : 0;
+        int statusH = (_pendingSweepSummary is null && _transientStatusText is not null) ? LogicalToDeviceUnits(StatusStripHeight) : 0;
+        int filterH = _filterVisible ? LogicalToDeviceUnits(FilterBarHeight) : 0;
         int footerH = LogicalToDeviceUnits(FooterHeight);
         int padX = LogicalToDeviceUnits(14);
         int padY = LogicalToDeviceUnits(10);
         int gap = LogicalToDeviceUnits(10);
 
-        int bannerTop = 1 + headerH + 1;
-        _errorBannerRect = bannerH > 0
-            ? new Rectangle(1, bannerTop, Math.Max(0, w - 2), bannerH)
-            : Rectangle.Empty;
+        int currentY = 1 + headerH + 1;
+
+        if (bannerH > 0)
+        {
+            _errorBannerRect = new Rectangle(1, currentY, Math.Max(0, w - 2), bannerH);
+            currentY += bannerH + 1;
+        }
+        else
+        {
+            _errorBannerRect = Rectangle.Empty;
+        }
 
         // Action Bar buttons (inside 1px outer frame)
-        int actionTop = bannerTop + (bannerH > 0 ? bannerH + 1 : 0);
         int btnHeight = actionH - (padY * 2);
         int usableActionW = Math.Max(40, w - 2 - (padX * 2) - gap);
         int leftBtnW = usableActionW / 2;
         int rightBtnW = usableActionW - leftBtnW;
 
-        _organizeButton.SetBounds(1 + padX, actionTop + padY, leftBtnW, btnHeight);
-        _pauseButton.SetBounds(1 + padX + leftBtnW + gap, actionTop + padY, rightBtnW, btnHeight);
+        _organizeButton.SetBounds(1 + padX, currentY + padY, leftBtnW, btnHeight);
+        _pauseButton.SetBounds(1 + padX + leftBtnW + gap, currentY + padY, rightBtnW, btnHeight);
+        currentY += actionH + 1;
+
+        // Optional dry-run confirmation strip
+        if (confirmH > 0)
+        {
+            _confirmStripRect = new Rectangle(1, currentY, Math.Max(0, w - 2), confirmH);
+            int smallBtnH = LogicalToDeviceUnits(22);
+            int confirmW = LogicalToDeviceUnits(64);
+            int cancelW = LogicalToDeviceUnits(58);
+            int smallGap = LogicalToDeviceUnits(6);
+            int smallBtnY = currentY + (confirmH - smallBtnH) / 2;
+            int cancelX = w - 1 - padX - cancelW;
+            int confirmX = cancelX - smallGap - confirmW;
+
+            _confirmSweepButton.SetBounds(confirmX, smallBtnY, confirmW, smallBtnH);
+            _cancelSweepButton.SetBounds(cancelX, smallBtnY, cancelW, smallBtnH);
+            currentY += confirmH + 1;
+        }
+        else
+        {
+            _confirmStripRect = Rectangle.Empty;
+        }
+
+        // Optional transient status strip (e.g., NO FILES TO ORGANIZE)
+        if (statusH > 0)
+        {
+            _statusStripRect = new Rectangle(1, currentY, Math.Max(0, w - 2), statusH);
+            currentY += statusH + 1;
+        }
+        else
+        {
+            _statusStripRect = Rectangle.Empty;
+        }
+
+        // Optional instant type-to-filter bar
+        if (filterH > 0)
+        {
+            _filterBarRect = new Rectangle(1, currentY, Math.Max(0, w - 2), filterH);
+            int labelW = TextRenderer.MeasureText("FILTER: ", _dividerFont, Size.Empty, TextFormatFlags.NoPadding).Width;
+            int boxX = 1 + padX + labelW + LogicalToDeviceUnits(2);
+            int boxH = Math.Max(14, _filterBox.PreferredHeight);
+            int boxY = currentY + Math.Max(2, (filterH - boxH) / 2);
+            int boxW = Math.Max(40, w - 1 - padX - boxX);
+            _filterBox.SetBounds(boxX, boxY, boxW, boxH);
+            currentY += filterH + 1;
+        }
+        else
+        {
+            _filterBarRect = Rectangle.Empty;
+        }
 
         // Main Receipt Ledger body
-        int ledgerTop = actionTop + actionH + 1;
         int footerTop = h - 1 - footerH;
-        int ledgerHeight = Math.Max(40, footerTop - 1 - ledgerTop);
-        _ledgerControl.SetBounds(1, ledgerTop, Math.Max(40, w - 2), ledgerHeight);
+        int ledgerHeight = Math.Max(40, footerTop - 1 - currentY);
+        _ledgerControl.SetBounds(1, currentY, Math.Max(40, w - 2), ledgerHeight);
 
         // Footer action links
         Size undoSize = _undoLink.MeasurePreferredSize();
         Size rulesSize = _editRulesLink.MeasurePreferredSize();
         Size folderSize = _openFolderLink.MeasurePreferredSize();
+        Size exportSize = _exportLink.MeasurePreferredSize();
 
         int linkY = footerTop + Math.Max(0, (footerH - undoSize.Height) / 2);
-        int sepGap = LogicalToDeviceUnits(13);
-        int cursorX = 1 + LogicalToDeviceUnits(12);
+        int sepGap = LogicalToDeviceUnits(10);
+        int cursorX = 1 + LogicalToDeviceUnits(10);
 
         _undoLink.SetBounds(cursorX, linkY, undoSize.Width, undoSize.Height);
         cursorX += undoSize.Width + sepGap;
@@ -377,6 +702,9 @@ public sealed class DashboardForm : Form
         cursorX += rulesSize.Width + sepGap;
 
         _openFolderLink.SetBounds(cursorX, linkY, folderSize.Width, folderSize.Height);
+        cursorX += folderSize.Width + sepGap;
+
+        _exportLink.SetBounds(cursorX, linkY, exportSize.Width, exportSize.Height);
     }
 
     private void OnLedgerEntryRightClicked(object? sender, (MoveRecord Entry, bool Exists, Point ScreenLocation) args)
@@ -384,6 +712,10 @@ public sealed class DashboardForm : Form
         _contextMenuEntry = args.Entry;
         _rowRevealItem.Enabled = args.Exists;
         _rowUndoItem.Enabled = args.Exists;
+        _rowUndoSweepItem.Enabled = _organizer.CanUndoLastSweep;
+        _rowUndoSweepItem.Text = _organizer.CanUndoLastSweep
+            ? $"Undo Last Sweep ({_organizer.LastSweepCount})"
+            : "Undo Last Sweep";
         _rowCopyPathItem.Enabled = true;
 
         _rowContextMenu.Show(args.ScreenLocation);
@@ -408,11 +740,19 @@ public sealed class DashboardForm : Form
             return;
         }
 
-        if (_organizer.UndoMove(_contextMenuEntry, out string message))
+        _organizer.UndoMove(_contextMenuEntry, out string message);
+        if (!string.IsNullOrWhiteSpace(message))
         {
             _notifyAction?.Invoke(message);
         }
-        else if (!string.IsNullOrWhiteSpace(message))
+
+        RefreshView();
+    }
+
+    private void OnUndoSweepClicked(object? sender, EventArgs e)
+    {
+        _organizer.UndoLastSweep(out string message);
+        if (!string.IsNullOrWhiteSpace(message))
         {
             _notifyAction?.Invoke(message);
         }
@@ -427,10 +767,15 @@ public sealed class DashboardForm : Form
             return;
         }
 
+        CopyPathToClipboard(_contextMenuEntry.DestinationPath);
+    }
+
+    private void CopyPathToClipboard(string path)
+    {
         try
         {
-            Clipboard.SetText(_contextMenuEntry.DestinationPath);
-            _notifyAction?.Invoke("Copied file path to clipboard.");
+            Clipboard.SetText(path);
+            FlashMastheadStamp("COPIED");
         }
         catch (Exception ex)
         {
@@ -438,13 +783,45 @@ public sealed class DashboardForm : Form
         }
     }
 
-    private async void OnOrganizeClicked(object? sender, EventArgs e)
+    private void OnOrganizeClicked(object? sender, EventArgs e)
     {
         if (_isOrganizing)
         {
             return;
         }
 
+        IReadOnlyList<PreviewMove> planned = _organizer.PreviewOrganizeExisting();
+        if (planned.Count == 0)
+        {
+            ShowTransientStatus("NO FILES TO ORGANIZE");
+            return;
+        }
+
+        int folderCount = planned
+            .Select(p => p.TargetFolder)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count();
+
+        string fileWord = planned.Count == 1 ? "FILE" : "FILES";
+        string folderWord = folderCount == 1 ? "FOLDER" : "FOLDERS";
+
+        _statusFlashTimer.Stop();
+        _transientStatusText = null;
+        _pendingSweepSummary = $"SWEEP {planned.Count} {fileWord} -> {folderCount} {folderWord}";
+        _confirmSweepButton.Visible = true;
+        _cancelSweepButton.Visible = true;
+        LayoutChildControls();
+        Invalidate();
+    }
+
+    private async void OnConfirmSweepClicked(object? sender, EventArgs e)
+    {
+        if (_isOrganizing)
+        {
+            return;
+        }
+
+        DismissPendingSweep();
         _isOrganizing = true;
         _suppressDeactivateHide = true;
         _organizeButton.Enabled = false;
@@ -456,6 +833,10 @@ public sealed class DashboardForm : Form
             if (count > 0)
             {
                 _notifyAction?.Invoke($"Organized {count} {(count == 1 ? "file" : "files")}.");
+            }
+            else
+            {
+                ShowTransientStatus("NO FILES MOVED");
             }
         }
         finally
@@ -554,8 +935,9 @@ public sealed class DashboardForm : Form
 
         PaintMastheadContent(g, headerRect, padX);
 
-        // Optional vermilion rules.json warning banner
         int currentY = headerRuleY + 1;
+
+        // Optional vermilion rules.json warning banner
         if (!_errorBannerRect.IsEmpty)
         {
             g.FillRectangle(Theme.PaperBrush, _errorBannerRect);
@@ -582,6 +964,64 @@ public sealed class DashboardForm : Form
         // 2. Action Bar bottom divider (dashed receipt-style hairline)
         int actionRuleY = currentY + actionH;
         g.DrawLine(Theme.DashedReceiptPen, 1 + padX, actionRuleY, w - 2 - padX, actionRuleY);
+
+        // Optional Dry-Run Confirmation Strip (#EFECE6)
+        if (!_confirmStripRect.IsEmpty && _pendingSweepSummary is not null)
+        {
+            g.FillRectangle(Theme.SurfaceBrush, _confirmStripRect);
+            g.DrawLine(Theme.RulePen, 1, _confirmStripRect.Bottom, w - 2, _confirmStripRect.Bottom);
+
+            int textRight = _confirmSweepButton.Left - LogicalToDeviceUnits(8);
+            var summaryRect = new Rectangle(
+                _confirmStripRect.X + padX,
+                _confirmStripRect.Y,
+                Math.Max(20, textRight - (_confirmStripRect.X + padX)),
+                _confirmStripRect.Height);
+
+            TextRenderer.DrawText(
+                g,
+                _pendingSweepSummary,
+                _dividerFont,
+                summaryRect,
+                Theme.PrimaryInk,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        }
+
+        // Optional transient status strip (e.g., NO FILES TO ORGANIZE)
+        if (!_statusStripRect.IsEmpty && _transientStatusText is not null)
+        {
+            g.FillRectangle(Theme.SurfaceBrush, _statusStripRect);
+            g.DrawLine(Theme.RulePen, 1, _statusStripRect.Bottom, w - 2, _statusStripRect.Bottom);
+
+            TextRenderer.DrawText(
+                g,
+                _transientStatusText,
+                _dividerFont,
+                _statusStripRect,
+                Theme.MutedGraphite,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        }
+
+        // Optional Filter Bar
+        if (!_filterBarRect.IsEmpty)
+        {
+            g.FillRectangle(Theme.PaperBrush, _filterBarRect);
+            g.DrawLine(Theme.RulePen, 1 + padX, _filterBarRect.Bottom, w - 2 - padX, _filterBarRect.Bottom);
+
+            var labelRect = new Rectangle(
+                _filterBarRect.X + padX,
+                _filterBarRect.Y,
+                Math.Max(20, _filterBox.Left - (_filterBarRect.X + padX)),
+                _filterBarRect.Height);
+
+            TextRenderer.DrawText(
+                g,
+                "FILTER:",
+                _dividerFont,
+                labelRect,
+                Theme.MutedGraphite,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        }
 
         // 3. Footer / Colophon (#EFECE6 band + top 1px #1A1A1A rule)
         int footerTop = h - 1 - footerH;
@@ -623,11 +1063,17 @@ public sealed class DashboardForm : Form
             Theme.MutedGraphite,
             flags);
 
-        // Right-aligned printed status stamp: [ ● ACTIVE ] or [ ○ PAUSED ]
+        // Right-aligned printed status stamp: [ ● COPIED ], [ ● ACTIVE ], or [ ○ PAUSED ]
+        bool hasTransientStamp = !string.IsNullOrEmpty(_transientStampText);
         bool paused = _organizer.IsPaused;
+
         string prefix = "[ ";
-        string dot = paused ? "○" : "●";
-        string suffix = paused ? " PAUSED ]" : " ACTIVE ]";
+        string dot = hasTransientStamp ? "●" : (paused ? "○" : "●");
+        string suffix = hasTransientStamp
+            ? $" {_transientStampText} ]"
+            : paused
+                ? " PAUSED ]"
+                : " ACTIVE ]";
 
         Size prefixSize = TextRenderer.MeasureText(g, prefix, _stampFont, Size.Empty, flags);
         Size dotSize = TextRenderer.MeasureText(g, dot, _stampFont, Size.Empty, flags);
@@ -637,8 +1083,16 @@ public sealed class DashboardForm : Form
         int stampX = headerRect.Right - padX - totalW;
         int stampY = headerRect.Top + (headerRect.Height - suffixSize.Height) / 2;
 
-        Color textColor = paused ? Theme.MutedGraphite : Theme.PrimaryInk;
-        Color dotColor = paused ? Theme.MutedGraphite : Theme.StampAccent;
+        Color textColor = hasTransientStamp
+            ? Theme.PrimaryInk
+            : paused
+                ? Theme.MutedGraphite
+                : Theme.PrimaryInk;
+        Color dotColor = hasTransientStamp
+            ? Theme.StampAccent
+            : paused
+                ? Theme.MutedGraphite
+                : Theme.StampAccent;
 
         TextRenderer.DrawText(g, prefix, _stampFont, new Point(stampX, stampY), textColor, flags);
         TextRenderer.DrawText(g, dot, _stampFont, new Point(stampX + prefixSize.Width, stampY), dotColor, flags);
@@ -649,18 +1103,17 @@ public sealed class DashboardForm : Form
     {
         const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
 
-        // Draw '·' separators centered between the three footer links
         DrawMidpointDot(g, _undoLink, _editRulesLink, footerRect, flags);
         DrawMidpointDot(g, _editRulesLink, _openFolderLink, footerRect, flags);
+        DrawMidpointDot(g, _openFolderLink, _exportLink, footerRect, flags);
 
         // Draw right-aligned colophon credit
         Size creditSize = TextRenderer.MeasureText(g, Theme.ColophonCredit, _footerFont, Size.Empty, flags);
-        int rightPad = LogicalToDeviceUnits(12);
+        int rightPad = LogicalToDeviceUnits(10);
         int creditX = footerRect.Right - rightPad - creditSize.Width;
         int creditY = footerRect.Top + (footerRect.Height - creditSize.Height) / 2;
 
-        // Only draw credit if it doesn't collide with the leftmost action links
-        if (creditX > _openFolderLink.Right + LogicalToDeviceUnits(6))
+        if (creditX > _exportLink.Right + LogicalToDeviceUnits(4))
         {
             TextRenderer.DrawText(
                 g,
@@ -686,12 +1139,15 @@ public sealed class DashboardForm : Form
         {
             _organizer.HistoryChanged -= OnOrganizerChanged;
             _organizer.StateChanged -= OnOrganizerChanged;
+            _statusFlashTimer.Dispose();
+            _stampFlashTimer.Dispose();
             _rowContextMenu.Dispose();
             _bannerToolTip.Dispose();
             _mastheadFont.Dispose();
             _subtitleFont.Dispose();
             _stampFont.Dispose();
             _buttonFont.Dispose();
+            _smallButtonFont.Dispose();
             _ledgerFont.Dispose();
             _ledgerStrikeFont.Dispose();
             _dividerFont.Dispose();
@@ -703,8 +1159,8 @@ public sealed class DashboardForm : Form
 
     /// <summary>
     /// Custom double-buffered scrollable receipt ledger control with date dividers,
-    /// strikethrough rendering for moved/deleted files, flat editorial scrollbar,
-    /// left-click to reveal, and right-click context menu support.
+    /// live filtering, keyboard selection (Up/Down/Enter/Ctrl+C), strikethrough for missing files,
+    /// flat editorial scrollbar, left-click reveal, and right-click context menu support.
     /// </summary>
     private sealed class ReceiptLedgerControl : Control
     {
@@ -727,9 +1183,11 @@ public sealed class DashboardForm : Form
 
         private IReadOnlyList<MoveRecord> _rawEntries = Array.Empty<MoveRecord>();
         private List<DisplayRow> _rows = new();
+        private string _filterText = string.Empty;
         private int _totalContentHeight;
         private int _scrollOffset;
         private int _hoveredRowIndex = -1;
+        private int _selectedRowIndex = -1;
         private bool _draggingThumb;
         private int _dragStartY;
         private int _dragStartOffset;
@@ -744,13 +1202,14 @@ public sealed class DashboardForm : Form
             _dividerFont = dividerFont;
             BackColor = Theme.PaperBackground;
             ForeColor = Theme.PrimaryInk;
-            TabStop = false;
+            TabStop = true;
 
             SetStyle(
                 ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.UserPaint |
                 ControlStyles.OptimizedDoubleBuffer |
-                ControlStyles.ResizeRedraw,
+                ControlStyles.ResizeRedraw |
+                ControlStyles.Selectable,
                 true);
         }
 
@@ -759,11 +1218,133 @@ public sealed class DashboardForm : Form
             _rawEntries = entries;
             RebuildDisplayRows();
             ClampScroll();
+            NormalizeSelection();
+            Invalidate();
+        }
+
+        public void SetFilter(string filterText)
+        {
+            string normalized = filterText.Trim();
+            if (string.Equals(_filterText, normalized, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _filterText = normalized;
+            _scrollOffset = 0;
+            _selectedRowIndex = -1;
+            RebuildDisplayRows();
+            ClampScroll();
+            NormalizeSelection();
+            Invalidate();
+        }
+
+        public void MoveSelection(int direction)
+        {
+            if (_rows.Count == 0)
+            {
+                return;
+            }
+
+            if (_selectedRowIndex < 0 || _selectedRowIndex >= _rows.Count || _rows[_selectedRowIndex].IsDivider)
+            {
+                int start = direction >= 0 ? FindFirstEntryIndex() : FindLastEntryIndex();
+                if (start >= 0)
+                {
+                    _selectedRowIndex = start;
+                    EnsureRowVisible(_selectedRowIndex);
+                    Invalidate();
+                }
+                return;
+            }
+
+            int idx = _selectedRowIndex + direction;
+            while (idx >= 0 && idx < _rows.Count)
+            {
+                if (!_rows[idx].IsDivider)
+                {
+                    _selectedRowIndex = idx;
+                    EnsureRowVisible(_selectedRowIndex);
+                    Invalidate();
+                    return;
+                }
+                idx += direction;
+            }
+        }
+
+        public bool TryGetSelectedEntry(out MoveRecord? entry, out bool exists)
+        {
+            if (_selectedRowIndex >= 0 &&
+                _selectedRowIndex < _rows.Count &&
+                !_rows[_selectedRowIndex].IsDivider &&
+                _rows[_selectedRowIndex].Entry is MoveRecord selected)
+            {
+                entry = selected;
+                exists = _rows[_selectedRowIndex].FileExists;
+                return true;
+            }
+
+            entry = null;
+            exists = false;
+            return false;
+        }
+
+        private int FindFirstEntryIndex()
+        {
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                if (!_rows[i].IsDivider)
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private int FindLastEntryIndex()
+        {
+            for (int i = _rows.Count - 1; i >= 0; i--)
+            {
+                if (!_rows[i].IsDivider)
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private void NormalizeSelection()
+        {
             if (_hoveredRowIndex >= _rows.Count)
             {
                 _hoveredRowIndex = -1;
             }
-            Invalidate();
+
+            if (_selectedRowIndex >= _rows.Count ||
+                (_selectedRowIndex >= 0 && _rows[_selectedRowIndex].IsDivider))
+            {
+                _selectedRowIndex = FindFirstEntryIndex();
+            }
+        }
+
+        private void EnsureRowVisible(int rowIndex)
+        {
+            if (rowIndex < 0 || rowIndex >= _rows.Count)
+            {
+                return;
+            }
+
+            DisplayRow row = _rows[rowIndex];
+            if (row.Top < _scrollOffset)
+            {
+                _scrollOffset = row.Top;
+            }
+            else if (row.Top + row.Height > _scrollOffset + ClientSize.Height)
+            {
+                _scrollOffset = (row.Top + row.Height) - ClientSize.Height;
+            }
+
+            ClampScroll();
         }
 
         private void RebuildDisplayRows()
@@ -776,12 +1357,19 @@ public sealed class DashboardForm : Form
             DateTime today = DateTime.Today;
             DateTime yesterday = today.AddDays(-1);
             DateTime? currentDate = null;
+            bool hasFilter = !string.IsNullOrEmpty(_filterText);
 
             for (int i = 0; i < _rawEntries.Count; i++)
             {
                 MoveRecord entry = _rawEntries[i];
-                DateTime entryDate = entry.Timestamp.Date;
+                if (hasFilter &&
+                    !entry.FileName.Contains(_filterText, StringComparison.OrdinalIgnoreCase) &&
+                    !entry.FolderName.Contains(_filterText, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
 
+                DateTime entryDate = entry.Timestamp.Date;
                 if (currentDate != entryDate)
                 {
                     currentDate = entryDate;
@@ -887,6 +1475,8 @@ public sealed class DashboardForm : Form
                 int idx = HitTestRow(e.Location);
                 if (idx >= 0 && !_rows[idx].IsDivider && _rows[idx].Entry is MoveRecord entry)
                 {
+                    _selectedRowIndex = idx;
+                    Invalidate();
                     EntryRightClicked?.Invoke(this, (entry, _rows[idx].FileExists, PointToScreen(e.Location)));
                 }
                 return;
@@ -926,9 +1516,15 @@ public sealed class DashboardForm : Form
             if (!wasDragging && e.Button == MouseButtons.Left && !IsOverScrollbar(e.Location))
             {
                 int idx = HitTestRow(e.Location);
-                if (idx >= 0 && !_rows[idx].IsDivider && _rows[idx].FileExists && _rows[idx].Entry is MoveRecord entry)
+                if (idx >= 0 && !_rows[idx].IsDivider)
                 {
-                    EntryClicked?.Invoke(this, entry);
+                    _selectedRowIndex = idx;
+                    Invalidate();
+
+                    if (_rows[idx].FileExists && _rows[idx].Entry is MoveRecord entry)
+                    {
+                        EntryClicked?.Invoke(this, entry);
+                    }
                 }
             }
         }
@@ -965,8 +1561,8 @@ public sealed class DashboardForm : Form
                 if (_hoveredRowIndex >= 0 && _rows[_hoveredRowIndex].Entry is MoveRecord entry)
                 {
                     string hint = _rows[_hoveredRowIndex].FileExists
-                        ? "Click to reveal in Explorer · Right-click for options"
-                        : "File moved or deleted · Right-click to copy path";
+                        ? "Click or Enter to reveal · Ctrl+C to copy path · Right-click for options"
+                        : "File moved or deleted · Ctrl+C or right-click to copy path";
 
                     _toolTip.SetToolTip(
                         this,
@@ -1016,9 +1612,13 @@ public sealed class DashboardForm : Form
 
             if (_rows.Count == 0)
             {
+                string emptyText = string.IsNullOrEmpty(_filterText)
+                    ? "— NO RECENT ENTRIES —"
+                    : "— NO MATCHING ENTRIES —";
+
                 TextRenderer.DrawText(
                     g,
-                    "— NO RECENT ENTRIES —",
+                    emptyText,
                     _font,
                     ClientRectangle,
                     Theme.MutedGraphite,
@@ -1037,6 +1637,7 @@ public sealed class DashboardForm : Form
             Size arrowSize = TextRenderer.MeasureText(g, " -> ", _font, Size.Empty, baseFlags);
             int colGap = LogicalToDeviceUnits(10);
             int rowBgWidth = ClientSize.Width - (NeedsScrollbar ? LogicalToDeviceUnits(LogicalScrollbarWidth + 8) : 0);
+            int selectBarW = Math.Max(2, LogicalToDeviceUnits(2));
 
             for (int i = 0; i < _rows.Count; i++)
             {
@@ -1070,10 +1671,18 @@ public sealed class DashboardForm : Form
                     continue;
                 }
 
+                bool isSelected = i == _selectedRowIndex;
+                bool isHovered = i == _hoveredRowIndex && row.FileExists;
                 var rowRect = new Rectangle(0, y, rowBgWidth, row.Height);
-                if (i == _hoveredRowIndex && row.FileExists)
+
+                if (isSelected || isHovered)
                 {
                     g.FillRectangle(Theme.SurfaceBrush, rowRect);
+                }
+
+                if (isSelected)
+                {
+                    g.FillRectangle(Theme.InkBrush, new Rectangle(0, y, selectBarW, row.Height));
                 }
 
                 Font rowFont = row.FileExists ? _font : _strikeFont;
@@ -1083,8 +1692,12 @@ public sealed class DashboardForm : Form
                 string folderText = entry.FolderName.ToUpperInvariant() + "/";
                 Size folderSize = TextRenderer.MeasureText(g, folderText, rowFont, Size.Empty, baseFlags);
 
+                // Cap folder column width if a nested date path is very long so filename remains readable
+                int maxFolderW = Math.Max(LogicalToDeviceUnits(80), (ClientSize.Width - padX - rightReserve) / 2);
+                int folderDrawW = Math.Min(folderSize.Width + 2, maxFolderW);
+
                 int timeX = padX;
-                int folderX = ClientSize.Width - rightReserve - folderSize.Width;
+                int folderX = ClientSize.Width - rightReserve - folderDrawW;
                 int arrowX = folderX - arrowSize.Width;
                 int fileX = timeX + timeSample.Width + colGap;
                 int fileWidth = Math.Max(20, arrowX - fileX);
@@ -1121,9 +1734,9 @@ public sealed class DashboardForm : Form
                     g,
                     folderText,
                     rowFont,
-                    new Rectangle(folderX, y, folderSize.Width + 2, row.Height),
+                    new Rectangle(folderX, y, folderDrawW, row.Height),
                     primaryColor,
-                    baseFlags);
+                    baseFlags | TextFormatFlags.EndEllipsis);
 
                 // Faint 1px #D4D0C8 hairline divider between adjacent entries within the same date group
                 if (i + 1 < _rows.Count && !_rows[i + 1].IsDivider)

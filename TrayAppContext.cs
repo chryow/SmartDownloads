@@ -5,14 +5,13 @@ using Microsoft.Win32;
 namespace SmartDownloads;
 
 /// <summary>
-/// Manages the system tray icon, Editorial E-Ink context menu, startup registration,
-/// single-instance activation signaling, and the compact receipt ledger popup lifecycle.
+/// Manages the system tray icon, Editorial E-Ink context menu, global hotkey (Ctrl+Shift+D),
+/// startup registration, single-instance activation signaling, and the receipt ledger popup lifecycle.
 /// </summary>
 public sealed class TrayAppContext : ApplicationContext
 {
     private const string StartupRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     private const string StartupValueName = "SmartDownloads";
-    private const int DefaultInstallerPurgeDays = 30;
 
     private readonly OrganizerService _organizer;
     private readonly DashboardForm _dashboard;
@@ -23,9 +22,11 @@ public sealed class TrayAppContext : ApplicationContext
     private readonly Icon _pausedIcon;
     private readonly SynchronizationContext? _uiContext;
     private readonly RegisteredWaitHandle? _relaunchWaitRegistration;
+    private readonly GlobalHotKeyWindow _hotKeyWindow;
 
     private readonly ToolStripMenuItem _pauseMenuItem;
     private readonly ToolStripMenuItem _undoMenuItem;
+    private readonly ToolStripMenuItem _undoSweepMenuItem;
     private readonly ToolStripMenuItem _startupMenuItem;
 
     private bool _isDisposed;
@@ -63,7 +64,9 @@ public sealed class TrayAppContext : ApplicationContext
 
         _pauseMenuItem = CreateMenuItem("Pause Watching", (_, _) => _organizer.TogglePause());
         _undoMenuItem = CreateMenuItem("Undo Last Move", OnUndoLastMoveClicked);
-        var purgeInstallersItem = CreateMenuItem("Purge Old Installers (30d+)", OnPurgeInstallersClicked);
+        _undoSweepMenuItem = CreateMenuItem("Undo Last Sweep", OnUndoLastSweepClicked);
+        var purgeOldFilesItem = CreateMenuItem("Purge Old Files", OnPurgeOldFilesClicked);
+        var exportReceiptItem = CreateMenuItem("Export Today's Receipt", OnExportReceiptClicked);
 
         var openDownloadsItem = CreateMenuItem("Open Downloads Folder", (_, _) => OpenDownloadsFolder());
         var editRulesItem = CreateMenuItem("Edit Rules (rules.json)", (_, _) => OpenRulesFile());
@@ -79,7 +82,9 @@ public sealed class TrayAppContext : ApplicationContext
             organizeNowItem,
             _pauseMenuItem,
             _undoMenuItem,
-            purgeInstallersItem,
+            _undoSweepMenuItem,
+            purgeOldFilesItem,
+            exportReceiptItem,
             new ToolStripSeparator(),
             openDownloadsItem,
             editRulesItem,
@@ -104,6 +109,12 @@ public sealed class TrayAppContext : ApplicationContext
         _organizer.StateChanged += OnOrganizerStateChanged;
         _organizer.HistoryChanged += OnOrganizerStateChanged;
         _organizer.RulesReloaded += OnRulesAutoReloaded;
+
+        _hotKeyWindow = new GlobalHotKeyWindow(ToggleDashboardFromHotKey);
+        if (!_hotKeyWindow.TryRegisterCtrlShiftD())
+        {
+            _organizer.Log("INFO", "Global hotkey Ctrl+Shift+D is already in use by another application; continuing without global hotkey.");
+        }
 
         if (showLedgerSignal is not null)
         {
@@ -130,6 +141,23 @@ public sealed class TrayAppContext : ApplicationContext
         };
         item.Click += onClick;
         return item;
+    }
+
+    private void ToggleDashboardFromHotKey()
+    {
+        if (_isDisposed || _dashboard.IsDisposed)
+        {
+            return;
+        }
+
+        if (_dashboard.Visible)
+        {
+            _dashboard.Hide();
+        }
+        else
+        {
+            _dashboard.ShowNearTray();
+        }
     }
 
     private void OnRelaunchSignaled(object? state, bool timedOut)
@@ -197,10 +225,31 @@ public sealed class TrayAppContext : ApplicationContext
         ShowBalloon(message);
     }
 
-    private void OnPurgeInstallersClicked(object? sender, EventArgs e)
+    private void OnUndoLastSweepClicked(object? sender, EventArgs e)
     {
-        _organizer.PurgeOldInstallers(DefaultInstallerPurgeDays, out string message);
+        _organizer.UndoLastSweep(out string message);
         ShowBalloon(message);
+    }
+
+    private void OnPurgeOldFilesClicked(object? sender, EventArgs e)
+    {
+        _organizer.PurgeOldFiles(out string message);
+        ShowBalloon(message);
+    }
+
+    private void OnExportReceiptClicked(object? sender, EventArgs e)
+    {
+        try
+        {
+            string receipt = _organizer.FormatTodayReceipt();
+            Clipboard.SetText(receipt);
+            ShowBalloon("Copied today's receipt summary to clipboard.");
+        }
+        catch (Exception ex)
+        {
+            _organizer.Log("ERROR", $"Failed to copy receipt summary: {ex.Message}");
+            ShowBalloon("Could not copy receipt summary to clipboard.");
+        }
     }
 
     private void OnReloadRulesClicked(object? sender, EventArgs e)
@@ -248,6 +297,13 @@ public sealed class TrayAppContext : ApplicationContext
         bool paused = _organizer.IsPaused;
         _pauseMenuItem.Checked = paused;
         _undoMenuItem.Enabled = _organizer.CanUndo;
+
+        bool canUndoSweep = _organizer.CanUndoLastSweep;
+        _undoSweepMenuItem.Enabled = canUndoSweep;
+        _undoSweepMenuItem.Text = canUndoSweep
+            ? $"Undo Last Sweep ({_organizer.LastSweepCount})"
+            : "Undo Last Sweep";
+
         _startupMenuItem.Checked = IsStartupEnabled();
 
         _notifyIcon.Icon = paused ? _pausedIcon : _activeIcon;
@@ -542,6 +598,7 @@ public sealed class TrayAppContext : ApplicationContext
         {
             _isDisposed = true;
 
+            _hotKeyWindow.Dispose();
             _relaunchWaitRegistration?.Unregister(waitObject: null);
 
             _organizer.StateChanged -= OnOrganizerStateChanged;
@@ -561,5 +618,75 @@ public sealed class TrayAppContext : ApplicationContext
         }
 
         base.Dispose(disposing);
+    }
+
+    /// <summary>
+    /// Hidden message-only NativeWindow that registers and listens for the global Ctrl+Shift+D hotkey.
+    /// </summary>
+    private sealed class GlobalHotKeyWindow : NativeWindow, IDisposable
+    {
+        private const int WmHotKey = 0x0312;
+        private const int HotKeyId = 0x5344; // "SD"
+        private const uint ModControl = 0x0002;
+        private const uint ModShift = 0x0004;
+        private const uint ModNoRepeat = 0x4000;
+
+        private readonly Action _onHotKeyPressed;
+        private bool _registered;
+        private bool _disposed;
+
+        public GlobalHotKeyWindow(Action onHotKeyPressed)
+        {
+            _onHotKeyPressed = onHotKeyPressed;
+            CreateHandle(new CreateParams());
+        }
+
+        public bool TryRegisterCtrlShiftD()
+        {
+            if (_disposed || Handle == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            _registered = RegisterHotKey(Handle, HotKeyId, ModControl | ModShift | ModNoRepeat, (uint)Keys.D);
+            return _registered;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WmHotKey && m.WParam.ToInt32() == HotKeyId)
+            {
+                _onHotKeyPressed();
+                return;
+            }
+
+            base.WndProc(ref m);
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            if (_registered && Handle != IntPtr.Zero)
+            {
+                UnregisterHotKey(Handle, HotKeyId);
+                _registered = false;
+            }
+
+            if (Handle != IntPtr.Zero)
+            {
+                DestroyHandle();
+            }
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     }
 }

@@ -24,6 +24,12 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Run automated unit tests
+        run: >
+          dotnet test SmartDownloads.Tests/SmartDownloads.Tests.csproj
+          -c Release
+          --verbosity normal
+
       - name: Publish compact single-file win-x64 executable (framework-dependent)
         run: >
           dotnet publish SmartDownloads.csproj
@@ -73,14 +79,14 @@ jobs:
           Lightweight, zero-dependency .NET 8 Windows system tray utility that automatically organizes your `Downloads` folder in an **Editorial E-Ink** aesthetic.
 
           ### Downloads
-          - **`SmartDownloads-win-x64-compact.exe`** (~230 KB) — requires the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/8.0).
+          - **`SmartDownloads-win-x64-compact.exe`** (~295 KB) — requires the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/8.0).
           - **`SmartDownloads-win-x64-standalone.exe`** (~69 MB) — self-contained single-file executable; **no installation or admin rights required** (recommended for locked-down work laptops).
           - **`SHA256SUMS.txt`** — SHA-256 verification checksums for both binaries.
 
-          ### Highlights
-          - **Security & Path Hardening:** Symlink/reparse-point and hidden-file protection on source files and target subfolders, strict Downloads containment checks on `organizer.log` replay and undo, Win32 `SHOpenFolderAndSelectItems` Explorer reveal, and verified current-path `HKCU\Run` startup entries
-          - **Corporate & Sleep/Wake Reliability:** Queries `FOLDERID_Downloads` (`SHGetKnownFolderPath`) for OneDrive/IT-redirected Downloads folders, self-heals `FileSystemWatcher` on error and system resume (`PowerModeChanged`), exponential backoff (`1s → 2s → 4s → 8s → 15s → 30s`), and automatic `%LOCALAPPDATA%\SmartDownloads` fallback when launched from read-only folders
-          - **Editorial Ledger UX:** Filename glob `"patterns"` in `rules.json` (e.g., `Screenshot* → Screenshots`), vermilion `rules.json` error banner while retaining last valid rules, receipt date dividers (`— TODAY —`, `— YESTERDAY —`), strikethrough for missing files, right-click row actions (`Reveal`, `Undo This Move`, `Copy Path`), safe 30-day `/Installers` Recycle-Bin purge, embedded `app.ico`, and dynamic multi-monitor DPI rescaling
+          ### What's New in v1.2.0
+          - **Smarter Rules Engine:** Added `"ignore"` globs evaluated first (default `["*_KEEP.*", "*.iso"]`), dynamic date tokens (`{YYYY}`, `{YYYY-MM}`, `{YYYY-MM-DD}`) with per-segment symlink/reparse validation, configurable `"purge_days"` Recycle-Bin maintenance, dry-run `PreviewOrganizeExisting()`, and `BatchId`-tagged **Undo Last Sweep** (persisted in `organizer.log`)
+          - **Keyboard-First Editorial Ledger:** Global `Ctrl+Shift+D` hotkey (`RegisterHotKey`), inline dry-run sweep confirmation strip (`SWEEP N FILES -> M FOLDERS` with `CONFIRM` / `CANCEL`), full keyboard navigation (`Up`/`Down`, `Enter`, `Ctrl+C`, `Ctrl+Z`, `Ctrl+Shift+Z`), instant type-to-filter (`Ctrl+F` or start typing, 2-step `Esc`), and one-click `EXPORT` receipt summary to clipboard
+          - **Automated CI Test Suite:** Added `SmartDownloads.Tests` (xUnit) verifying path containment, rule priority, date token expansion, collision renaming, malformed `rules.json` recovery, and batch undo on every build before publishing
           EOF
 
           TAG="${GITHUB_REF_NAME}"
