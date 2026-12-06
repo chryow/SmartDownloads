@@ -312,5 +312,34 @@ public sealed class OrganizerServiceTests : IDisposable
         Assert.NotNull(svc.LastRulesError);
         Assert.Equal("Documents", svc.ResolveTargetFolder("invoice.pdf"));
     }
+
+    [Fact]
+    public void DashboardFormAndTrayAppContext_ConstructAndResizeWithoutStartupCrash()
+    {
+        Exception? uiException = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                using OrganizerService svc = CreateService();
+                using var dashboard = new DashboardForm(svc, () => { }, () => { }, _ => { });
+                dashboard.RefreshView();
+                dashboard.ClientSize = new Size(400, 460);
+
+                // Also smoke-test full TrayAppContext startup & clean disposal
+                var trayOrganizer = CreateService();
+                using var tray = new TrayAppContext(trayOrganizer);
+            }
+            catch (Exception ex)
+            {
+                uiException = ex;
+            }
+        });
+
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(15)), "STA UI smoke test timed out.");
+        Assert.Null(uiException);
+    }
 }
 

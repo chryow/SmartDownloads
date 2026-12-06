@@ -67,6 +67,7 @@ public sealed class DashboardForm : Form
     private bool _filterVisible;
     private bool _isOrganizing;
     private bool _suppressDeactivateHide;
+    private bool _isInitialized;
     private int _lastScaledDpi;
 
     public DateTime LastDeactivatedUtc { get; private set; } = DateTime.MinValue;
@@ -94,6 +95,8 @@ public sealed class DashboardForm : Form
         _dividerFont = Theme.CreateMonoFont(7.25f);
         _footerFont = Theme.CreateMonoFont(7.0f);
 
+        SuspendLayout();
+
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
@@ -112,7 +115,6 @@ public sealed class DashboardForm : Form
             true);
 
         _lastScaledDpi = DeviceDpi;
-        ClientSize = new Size(LogicalToDeviceUnits(LogicalWidth), LogicalToDeviceUnits(LogicalHeight));
 
         _statusFlashTimer = new System.Windows.Forms.Timer { Interval = 2500 };
         _statusFlashTimer.Tick += (_, _) =>
@@ -255,6 +257,10 @@ public sealed class DashboardForm : Form
 
         _organizer.HistoryChanged += OnOrganizerChanged;
         _organizer.StateChanged += OnOrganizerChanged;
+
+        _isInitialized = true;
+        ClientSize = new Size(LogicalToDeviceUnits(LogicalWidth), LogicalToDeviceUnits(LogicalHeight));
+        ResumeLayout(performLayout: false);
 
         LayoutChildControls();
         RefreshView();
@@ -404,6 +410,10 @@ public sealed class DashboardForm : Form
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
+        if (!_isInitialized)
+        {
+            return;
+        }
         _lastScaledDpi = DeviceDpi;
         ClientSize = new Size(LogicalToDeviceUnits(LogicalWidth), LogicalToDeviceUnits(LogicalHeight));
         LayoutChildControls();
@@ -587,6 +597,10 @@ public sealed class DashboardForm : Form
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
+        if (!_isInitialized)
+        {
+            return;
+        }
         LayoutChildControls();
         Invalidate();
     }
@@ -595,6 +609,11 @@ public sealed class DashboardForm : Form
 
     private void LayoutChildControls()
     {
+        if (!_isInitialized)
+        {
+            return;
+        }
+
         int w = ClientSize.Width;
         int h = ClientSize.Height;
 

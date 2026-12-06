@@ -107,6 +107,10 @@ jobs:
           - **`SmartDownloads-win-x64-standalone.exe`** (~69 MB) — self-contained single-file executable; **no installation or admin rights required** (recommended for locked-down work laptops).
           - **`SHA256SUMS.txt`** — SHA-256 verification checksums for both binaries.
 
+          ### Bug Fixes (v1.2.2)
+          - Fixed fatal startup `NullReferenceException` in `DashboardForm` where setting `ClientSize` triggered `OnResize` / `LayoutChildControls()` before child controls were initialized
+          - Added an automated Windows STA startup smoke test (`DashboardForm` + `TrayAppContext`) to CI to prevent startup regressions
+
           ### Security Hardening (v1.2.1)
           - Pinned all Win32 P/Invokes to `%SystemRoot%\System32` (`DefaultDllImportSearchPaths(System32)` / `CA5392`) to prevent DLL search-order hijacking
           - Added `CWE-117` log sanitization stripping newlines and control characters from `organizer.log` entries to prevent forged move replay
